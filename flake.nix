@@ -105,6 +105,15 @@
             WIT_DEV_SHELL = "1";
             VERUS_BIN = "${tools.verus}/bin/verus";
             shellHook = ''
+              # A minimal checkout may lack a host CA bundle. Keep the
+              # developer's trust settings whenever they point to a real file.
+              if [ ! -s "''${SSL_CERT_FILE:-}" ]; then
+                if [ -s "''${NIX_SSL_CERT_FILE:-}" ]; then
+                  export SSL_CERT_FILE="$NIX_SSL_CERT_FILE"
+                else
+                  export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+                fi
+              fi
               if root="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -f "$root/scripts/install-hooks.sh" ]; then
                 bash "$root/scripts/install-hooks.sh" || exit 1
               fi

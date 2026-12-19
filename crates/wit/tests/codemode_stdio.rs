@@ -806,6 +806,13 @@ fn last_pid(path: &Path) -> anyhow::Result<u32> {
 }
 
 async fn wait_for_pid_exit(pid: u32) -> anyhow::Result<()> {
+    // Check the probe itself before treating a nonzero exit as evidence of
+    // cleanup. Nix supplies kill via PATH and has no /bin/kill.
+    #[cfg(unix)]
+    assert!(
+        pid_is_alive(std::process::id()).await?,
+        "kill -0 could not detect the running test process"
+    );
     for _ in 0..80 {
         if !pid_is_alive(pid).await? {
             return Ok(());
@@ -817,7 +824,7 @@ async fn wait_for_pid_exit(pid: u32) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 async fn pid_is_alive(pid: u32) -> anyhow::Result<bool> {
-    Ok(tokio::process::Command::new("/bin/kill")
+    Ok(tokio::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
