@@ -78,6 +78,26 @@ pub fn snapshot_id(repo: &str, commit: &str) -> (id: String)
     value
 }
 
+pub enum Lookup { Primary, Retry, Public }
+
+/// A public retry is local to one read. Never retry a success, a transport
+/// failure or a request with no configured header. Keep the primary failure
+/// if the retry fails. A completed retry can never ask for another one.
+pub fn lookup(attached: bool, success: bool, rejected: bool, retry: Option<bool>)
+    -> (decision: Lookup)
+    ensures
+        (decision is Retry) <==> attached && !success && rejected && retry.is_none(),
+        (decision is Public) <==> attached && !success && rejected && retry == Some(true),
+        (decision is Primary) <==> !attached || success || !rejected || retry == Some(false),
+{
+    if success || !attached || !rejected { return Lookup::Primary; }
+    match retry {
+        None => Lookup::Retry,
+        Some(true) => Lookup::Public,
+        Some(false) => Lookup::Primary,
+    }
+}
+
 pub enum Choice { Branch, Tag, Missing }
 
 /// An explicitly qualified name cannot fall through to the other namespace.

@@ -340,17 +340,18 @@ fn is_full_sha(value: &str) -> bool {
 }
 
 fn query_remote_refs(context: &OperationContext, remote: &str) -> Result<RemoteRefs, String> {
-    let mut command = crate::gitops::ops::github_git_command();
-    command.args([
-        "ls-remote",
-        "--symref",
-        remote,
-        "HEAD",
-        "refs/heads/*",
-        "refs/tags/*",
-    ]);
-    let output = command_output(context, &mut command, "run git ls-remote")
-        .map_err(|err| contextual_error(context, "failed to run git ls-remote", err))?;
+    let output = crate::gitops::ops::remote_git_output(|mut command| {
+        command.args([
+            "ls-remote",
+            "--symref",
+            remote,
+            "HEAD",
+            "refs/heads/*",
+            "refs/tags/*",
+        ]);
+        command_output(context, &mut command, "run git ls-remote")
+    })
+    .map_err(|err| contextual_error(context, "failed to run git ls-remote", err))?;
     if !output.status.success() {
         return Err(format!(
             "git ls-remote failed: {}",
@@ -593,12 +594,19 @@ fn run_git_with_context(
     args: &[&str],
     action: &str,
 ) -> Result<(), String> {
-    let mut command = crate::gitops::ops::github_git_command();
-    if let Some(repo_path) = repo_path {
-        command.arg("-C").arg(repo_path);
+    let run = |mut command: std::process::Command| {
+        if let Some(repo_path) = repo_path {
+            command.arg("-C").arg(repo_path);
+        }
+        command.args(args);
+        command_output(context, &mut command, action)
+    };
+    let output = if args.first() == Some(&"fetch") {
+        crate::gitops::ops::remote_git_output(run)
+    } else {
+        run(crate::gitops::ops::github_git_command())
     }
-    command.args(args);
-    let output = command_output(context, &mut command, action).map_err(|err| err.to_string())?;
+    .map_err(|err| err.to_string())?;
     if !output.status.success() {
         return Err(format!("failed to {action}: {}", "git diagnostic omitted"));
     }

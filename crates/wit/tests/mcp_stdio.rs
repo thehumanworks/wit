@@ -818,10 +818,24 @@ async fn enterprise_refs_use_selected_host_and_local_auth() -> anyhow::Result<()
     std::fs::write(
         &git,
         r#"#!/bin/sh
-[ "$GIT_CONFIG_KEY_0" = 'http.https://git.example/.extraHeader' ] || exit 41
-[ "$GIT_CONFIG_VALUE_0" = 'Authorization: Basic eC1hY2Nlc3MtdG9rZW46c3ludGhldGlj' ] || exit 42
 case "$*" in
-  *'http.followRedirects=false ls-remote --symref https://git.example/owner/repo'*) ;;
+  *'http.followRedirects=false ls-remote --symref https://git.example/owner/public'*)
+    if [ -n "$GIT_CONFIG_VALUE_0" ]; then
+      printf 'authenticated\n' > "$0.public"
+      printf 'remote: Repository not found.\n' >&2
+      exit 128
+    fi
+    printf 'public\n' >> "$0.public"
+    ;;
+  *'http.followRedirects=false ls-remote --symref https://git.example/owner/transport'*)
+    printf 'request\n' >> "$0.transport"
+    printf 'fatal: host not found\n' >&2
+    exit 128
+    ;;
+  *'http.followRedirects=false ls-remote --symref https://git.example/owner/repo'*)
+    [ "$GIT_CONFIG_KEY_0" = 'http.https://git.example/.extraHeader' ] || exit 41
+    [ "$GIT_CONFIG_VALUE_0" = 'Authorization: Basic eC1hY2Nlc3MtdG9rZW46c3ludGhldGlj' ] || exit 42
+    ;;
   *) exit 43 ;;
 esac
 printf 'ref: refs/heads/main\tHEAD\n1111111111111111111111111111111111111111\tHEAD\n1111111111111111111111111111111111111111\trefs/heads/main\n'
@@ -840,6 +854,30 @@ printf 'ref: refs/heads/main\tHEAD\n1111111111111111111111111111111111111111\tHE
         }),
     )?;
     let client = ().serve(transport).await?;
+    // A failed authenticated lookup must neither poison the next
+    // repository nor trigger a retry for an unrelated transport failure.
+    let public = client
+        .call_tool(
+            CallToolRequestParams::new("wit_refs").with_arguments(object!({"repo":"owner/public"})),
+        )
+        .await?;
+    assert_ne!(public.is_error, Some(true), "{public:?}");
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("git.public"))?,
+        "authenticated\npublic\n"
+    );
+    let transport = client
+        .call_tool(
+            CallToolRequestParams::new("wit_refs")
+                .with_arguments(object!({"repo":"owner/transport"})),
+        )
+        .await?;
+    assert_eq!(transport.is_error, Some(true));
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("git.transport"))?,
+        "request\n"
+    );
+
     let result = client
         .call_tool(
             CallToolRequestParams::new("wit_refs").with_arguments(object!({"repo":"owner/repo"})),

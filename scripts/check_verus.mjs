@@ -96,6 +96,7 @@ const wrong = {
   "refs::choose": "Choice::Branch",
   "refs::compare": "None",
   "refs::full_sha": "id.len() == 40",
+  "refs::lookup": "Lookup::Retry",
   "refs::reuse": "identity",
   "refs::snapshot_id": "String::new()",
   "refs::same_commit": "a.len() == b.len()",

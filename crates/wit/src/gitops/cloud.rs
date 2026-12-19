@@ -164,9 +164,18 @@ pub(crate) fn set_test_config(config: Option<CloudCacheConfig>) {
 }
 
 fn active_config() -> Option<CloudCacheConfig> {
+    // A loopback fixture supplies its entire configuration. It must not
+    // depend on the developer's GitHub login or contact a real repository.
     #[cfg(test)]
     if let Some(config) = TEST_CONFIG.with(|slot| slot.borrow().clone()) {
         return config;
+    }
+    if wit_snapshot::auth::hostname()
+        .ok()
+        .and_then(|h| wit_snapshot::auth::token(&h))
+        .is_some()
+    {
+        return None;
     }
     CloudCacheConfig::from_env()
 }
@@ -181,13 +190,6 @@ pub(crate) fn fill_from_cloud(
     dest: &Path,
     deadline: Option<Instant>,
 ) -> bool {
-    if wit_snapshot::auth::hostname()
-        .ok()
-        .and_then(|h| wit_snapshot::auth::token(&h))
-        .is_some()
-    {
-        return false;
-    }
     fill_with(active_config(), remote_url, branch, commit, dest, deadline)
 }
 

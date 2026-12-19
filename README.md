@@ -777,7 +777,10 @@ represent a custom port or API path.
 Disk caches for enterprise hosts live under `hosts/HOST` beneath `WIT_CACHE_DIR`.
 Git authentication is passed in child-process environment configuration, never in
 remote URLs, command-line arguments, or persisted git configuration. Authenticated
-requests skip the shared cloud pack cache.
+requests skip the shared cloud pack cache. If Git reports a missing repository
+or rejects Wit's authentication header, Wit retries that read once without
+the header. Later requests still use the configured credential, including
+when an MCP session moves from a public repository to a private one.
 
 The CLI and local stdio MCP Rust parent hold credentials only in process memory.
 Generated Code Mode workers still have no environment, network, or credential
