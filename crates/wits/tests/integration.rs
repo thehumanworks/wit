@@ -7,7 +7,9 @@ use wits::client::{BASE_API_ENDPOINT, GrepClient};
 use wits::types::GrepSearchResult;
 
 fn cassette_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/cassettes")
+    // Cargo runs tests in the current package, even when the binary was
+    // compiled from a previous temporary checkout sharing its target dir.
+    PathBuf::from("tests/cassettes")
 }
 
 fn load_cassette(name: &str) -> String {

@@ -14,13 +14,21 @@ use wasmtime::{Caller, Engine, Linker, Module, Store};
 
 const ERR_OK: i32 = 0;
 
+fn manifest_dir() -> PathBuf {
+    // cargo run supplies the current checkout, even with a shared build
+    // cache. Keep the compile-time default for direct binary invocation.
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}
+
 fn cassette_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/cassettes")
+    manifest_dir().join("tests/cassettes")
 }
 
 fn default_wasm_path() -> PathBuf {
     // Prefer release-like target dir used by the check script; fall back to debug.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = manifest_dir();
     let workspace = manifest_dir
         .parent()
         .and_then(|p| p.parent())

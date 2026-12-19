@@ -16,7 +16,8 @@ class Selection(unittest.TestCase):
         self.assertEqual(verify.select(["docs/notes.md"]), ["policy"])
         self.assertEqual(verify.select(["sdk/python/wit_api/client.py"]), ["policy", "python"])
         self.assertEqual(verify.select(["formal/Wit/Basic.lean"]), ["policy", "lean"])
-        self.assertEqual(verify.select(["README.md"]), ["policy", "help"])
+        for path in ("README.md", "AGENTS.md", "scripts/check_cli_help.sh"):
+            self.assertEqual(verify.select([path]), ["policy", "help"])
 
         self.assertEqual(verify.select(["crates/wits/src/client.rs"]), ["policy", "verus", "wits"])
         for name in [
@@ -29,6 +30,7 @@ class Selection(unittest.TestCase):
     def test_proof_inputs_and_dependents(self):
         cases = {
             "crates/wit/src/sed.rs": {"verus", "rust"},
+            "crates/test_cache.rs": {"verus", "rust"},
             "crates/wit-contracts/src/refs.rs": {"verus", "rust", "lean", "wasm", "url", "docs"},
             "crates/wit/src/cli.rs": {"verus", "rust", "lean"},
             "crates/wit/src/gitops/cloud.rs": {"lean", "cache", "rust", "verus"},
@@ -208,6 +210,31 @@ class Hook(unittest.TestCase):
         self.assertIn("proof failed", self.git("commit", "-qm", "rename", ok=False))
         self.git("rm", "-q", "scripts/check_verus.sh")
         self.assertIn("verus failed", self.git("commit", "-qm", "missing", ok=False))
+
+    def test_index_change_during_tests_blocks_commit(self):
+        self.install()
+        before = self.git("rev-parse", "HEAD")
+        # Simulate another writer staging a file while a passing test runs.
+        (self.repo / "late.md").write_text("unverified")
+        test = self.repo / "sdk/python/tests/test_example.py"
+        with test.open("a") as out:
+            out.write(
+                f"import subprocess\nsubprocess.run(['git', 'add', 'late.md'], cwd={str(self.repo)!r}, check=True)\n"
+            )
+        self.git("add", "sdk/python")
+        output = self.git("commit", "-qm", "race", ok=False)
+        self.assertIn("staged tree changed", output)
+        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("show", ":late.md"), "unverified")
+
+    def test_installed_launcher_uses_index_even_if_hook_is_missing_from_worktree(self):
+        self.install()
+        (self.repo / ".githooks/pre-commit").unlink()
+        self.value.write_text("bad")
+        self.git("add", "sdk/python")
+        self.assertIn("AssertionError", self.git("commit", "-qm", "broken", ok=False))
+        self.git("add", "-u", ".githooks")
+        self.assertIn(".githooks/pre-commit", self.git("commit", "-qm", "deleted", ok=False))
 
     def test_installer_never_overwrites_an_existing_hook(self):
         hook = self.repo / ".git/hooks/pre-commit"

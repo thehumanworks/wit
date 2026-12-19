@@ -52,7 +52,20 @@ CHECKS = {
     ],
     "help": [
         script("cli_help"),
-        ("cargo", "test", "--locked", "-p", "wit", "--lib", "--test", "docs_contract"),
+        ("cargo", "test", "--locked", "-p", "wit", "--test", "docs_contract"),
+        # Only the library tests that embed these docs. Other tests need
+        # sibling worker binaries built by the full workspace run.
+        (
+            "cargo",
+            "test",
+            "--locked",
+            "-p",
+            "wit",
+            "--lib",
+            "--",
+            "tests::cli_",
+            "tests::code_mode_readme_",
+        ),
     ],
     "wasm": [script("wit_snapshot_wasm")],
     "docs": [script("docs_site")],
@@ -72,6 +85,7 @@ RULES = {
     ),
     "wits": ("crates/wits/",),
     "rust": (
+        "crates/test_cache.rs",
         "crates/wit/",
         "crates/wit-quickjs-spike/",
         "crates/wit-snapshot/",

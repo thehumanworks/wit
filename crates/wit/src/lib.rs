@@ -13,6 +13,10 @@ pub mod sed;
 pub mod snapshot;
 mod tls;
 
+#[cfg(test)]
+#[path = "../../test_cache.rs"]
+mod test_cache;
+
 pub use tls::ensure_rustls_provider;
 
 #[cfg(test)]

@@ -1,3 +1,6 @@
+#[path = "../../test_cache.rs"]
+mod test_cache;
+
 use std::{collections::HashMap, sync::Arc};
 #[cfg(feature = "http")]
 use wiremock::{
@@ -283,19 +286,13 @@ async fn memory_memory_pressure_on_tiny_budget() {
 
 #[tokio::test]
 async fn memory_backend_never_writes_cache_dir() {
-    let dir = tempfile::tempdir().unwrap();
-    // Safety: test isolation; restore not required because process-local.
-    unsafe {
-        std::env::set_var("WIT_CACHE_DIR", dir.path());
+    if !test_cache::memory_child() {
+        return;
     }
     let backend = primed_backend(MemoryBackendLimits::default());
     let snap = backend.open("acme/demo", None).await.unwrap();
     let _ = snap.list(None).unwrap();
     let _ = snap.read("README.md").await.unwrap();
-    assert!(
-        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
-        "memory backend must not create cache files"
-    );
 }
 
 /// Integration-style: real HTTP server (wiremock), still no live GitHub.

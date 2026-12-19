@@ -2042,11 +2042,8 @@ mod tests {
 
     #[tokio::test]
     async fn memory_snapshot_list_and_read_without_disk() {
-        let probe = tempfile::tempdir().unwrap();
-        let previous_cache = std::env::var_os("WIT_CACHE_DIR");
-        // Safety: scoped env override restored before the test returns.
-        unsafe {
-            std::env::set_var("WIT_CACHE_DIR", probe.path());
+        if !crate::test_cache::memory_child() {
+            return;
         }
         let (operations, snapshot_id) = operations_with_memory_snapshot();
         let listed = operations
@@ -2096,26 +2093,12 @@ mod tests {
             panic!("expected text read");
         };
         assert_eq!(page.text, "hello world");
-        assert!(
-            std::fs::read_dir(probe.path()).unwrap().next().is_none(),
-            "memory MCP path must not write WIT_CACHE_DIR"
-        );
-        // Safety: restore previous value so parallel tests are not polluted.
-        unsafe {
-            match previous_cache {
-                Some(value) => std::env::set_var("WIT_CACHE_DIR", value),
-                None => std::env::remove_var("WIT_CACHE_DIR"),
-            }
-        }
     }
 
     #[tokio::test]
     async fn memory_search_code_without_disk() {
-        let probe = tempfile::tempdir().unwrap();
-        let previous_cache = std::env::var_os("WIT_CACHE_DIR");
-        // Safety: scoped env override restored before the test returns.
-        unsafe {
-            std::env::set_var("WIT_CACHE_DIR", probe.path());
+        if !crate::test_cache::memory_child() {
+            return;
         }
         let (operations, snapshot_id) = operations_with_memory_snapshot();
         let page = operations
@@ -2155,17 +2138,6 @@ mod tests {
                 .any(|item| item.path == "src/lib.rs"),
             "expected src/lib.rs context hit"
         );
-        assert!(
-            std::fs::read_dir(probe.path()).unwrap().next().is_none(),
-            "memory wit_search_code must not write WIT_CACHE_DIR"
-        );
-        // Safety: restore previous value so parallel tests are not polluted.
-        unsafe {
-            match previous_cache {
-                Some(value) => std::env::set_var("WIT_CACHE_DIR", value),
-                None => std::env::remove_var("WIT_CACHE_DIR"),
-            }
-        }
     }
 
     #[tokio::test]
@@ -2175,11 +2147,8 @@ mod tests {
             matchers::{method, path},
         };
 
-        let probe = tempfile::tempdir().unwrap();
-        let previous_cache = std::env::var_os("WIT_CACHE_DIR");
-        // Safety: scoped env override restored before the test returns.
-        unsafe {
-            std::env::set_var("WIT_CACHE_DIR", probe.path());
+        if !crate::test_cache::memory_child() {
+            return;
         }
 
         let server = MockServer::start().await;
@@ -2214,18 +2183,6 @@ mod tests {
             operations.snapshots.lock().unwrap().is_empty(),
             "failed open must not publish a snapshot"
         );
-        assert!(
-            std::fs::read_dir(probe.path()).unwrap().next().is_none(),
-            "memory wit_open must not write WIT_CACHE_DIR on failure"
-        );
-
-        // Safety: restore previous value so parallel tests are not polluted.
-        unsafe {
-            match previous_cache {
-                Some(value) => std::env::set_var("WIT_CACHE_DIR", value),
-                None => std::env::remove_var("WIT_CACHE_DIR"),
-            }
-        }
     }
 
     #[tokio::test]

@@ -100,6 +100,9 @@ in
         ];
         env = {
           CARGO_PROFILE_TEST_DEBUG = "0";
+          # The HTTP clients load roots at construction, even when wiremock
+          # handles every request over loopback. Sandboxes have no host bundle.
+          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # Container init processes do not always reap adopted children. Keep

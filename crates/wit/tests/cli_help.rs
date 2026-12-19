@@ -12,7 +12,7 @@
 //!   `formal/Wit/CacheSource.lean` proves against the code.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 const UPDATE_ENV: &str = "WIT_UPDATE_HELP_SNAPSHOTS";
@@ -100,7 +100,9 @@ fn command_paths() -> Vec<Vec<String>> {
 }
 
 fn snapshot_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots/help")
+    // cargo test sets the working directory to the current package. A
+    // cached binary can have a different compile-time manifest directory.
+    PathBuf::from("tests/snapshots/help")
 }
 
 fn snapshot_name(path: &[String]) -> String {

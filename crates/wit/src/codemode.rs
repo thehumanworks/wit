@@ -315,8 +315,6 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    static ENVIRONMENT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     #[test]
     fn code_mode_advertises_exactly_one_tool_with_all_generated_operations() {
         let server = CodeModeMcpServer::new("unused-in-contract-test");
@@ -435,10 +433,9 @@ mod tests {
     #[tokio::test]
     async fn one_program_pages_and_reads_fixture_and_snapshot_survives_next_call()
     -> anyhow::Result<()> {
-        let _environment_lock = ENVIRONMENT_LOCK.lock().await;
-        let cache = tempfile::tempdir()?;
-        let fixture = seed_cached_repo(cache.path())?;
-        let _environment = TestEnvironment::install(cache.path(), &fixture.git_config);
+        if !cached_repo_child(None)? {
+            return Ok(());
+        }
         let (client, server_task) = start_code_client(worker_path()?).await?;
         let first = successful_value(
             call_code(
@@ -510,17 +507,11 @@ mod tests {
 
     #[tokio::test]
     async fn successful_open_redacts_cache_refresh_error_before_worker_ipc() -> anyhow::Result<()> {
-        let _environment_lock = ENVIRONMENT_LOCK.lock().await;
-        let cache = tempfile::tempdir()?;
-        let fixture = seed_cached_repo(cache.path())?;
-        let metadata_path = cache
-            .path()
-            .join("owner/repo/branches/b-main/metadata.json");
-        let mut metadata: Value = serde_json::from_slice(&std::fs::read(&metadata_path)?)?;
-        metadata["last_error"] =
-            json!("fetch failed at /private/cache/repo.git with GITHUB_TOKEN=review-secret");
-        std::fs::write(&metadata_path, serde_json::to_vec_pretty(&metadata)?)?;
-        let _environment = TestEnvironment::install(cache.path(), &fixture.git_config);
+        if !cached_repo_child(Some(
+            "fetch failed at /private/cache/repo.git with GITHUB_TOKEN=review-secret",
+        ))? {
+            return Ok(());
+        }
         let server = CodeModeMcpServer::new(worker_path()?);
 
         let opened = successful_value(
@@ -704,39 +695,20 @@ mod tests {
         command
     }
 
-    struct TestEnvironment(Vec<(String, Option<std::ffi::OsString>)>);
-
-    impl TestEnvironment {
-        fn install(cache: &Path, git_config: &Path) -> Self {
-            let values = [
-                ("WIT_CACHE_DIR", cache.as_os_str()),
-                ("GIT_CONFIG_GLOBAL", git_config.as_os_str()),
-                ("GIT_CONFIG_NOSYSTEM", std::ffi::OsStr::new("1")),
-            ];
-            let previous = values
-                .iter()
-                .map(|(name, _)| ((*name).to_owned(), std::env::var_os(name)))
-                .collect();
-            for (name, value) in values {
-                // SAFETY: this focused test is run in isolation; the guard restores every value.
-                unsafe { std::env::set_var(name, value) };
+    fn cached_repo_child(last_error: Option<&str>) -> anyhow::Result<bool> {
+        let parent = crate::test_cache::run(|cmd, cache| {
+            let fixture = seed_cached_repo(cache)?;
+            if let Some(message) = last_error {
+                let path = cache.join("owner/repo/branches/b-main/metadata.json");
+                let mut metadata: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                metadata["last_error"] = json!(message);
+                std::fs::write(path, serde_json::to_vec_pretty(&metadata)?)?;
             }
-            Self(previous)
-        }
-    }
-
-    impl Drop for TestEnvironment {
-        fn drop(&mut self) {
-            for (name, value) in self.0.drain(..) {
-                // SAFETY: see install; restoration happens before the isolated test returns.
-                unsafe {
-                    if let Some(value) = value {
-                        std::env::set_var(name, value);
-                    } else {
-                        std::env::remove_var(name);
-                    }
-                }
-            }
-        }
+            cmd.env("GIT_CONFIG_GLOBAL", &fixture.git_config)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("WIT_SNAPSHOT_BACKEND", "disk");
+            Ok(fixture)
+        })?;
+        Ok(parent.is_none())
     }
 }
