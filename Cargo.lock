@@ -6670,7 +6670,7 @@ dependencies = [
 
 [[package]]
 name = "wit"
-version = "0.1.74"
+version = "0.1.75"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7025,6 +7025,7 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
 
 
 
