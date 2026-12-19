@@ -328,11 +328,11 @@ pub struct SymbolFilter {
 
 impl SymbolFilter {
     fn keep(&self, symbol: &AstSymbol) -> bool {
-        (self.kinds.is_empty() || self.kinds.iter().any(|kind| kind == &symbol.kind))
-            && self
-                .name
-                .as_ref()
-                .is_none_or(|regex| regex.is_match(&symbol.name))
+        wit_contracts::ast::keep(
+            self.kinds.is_empty(),
+            self.kinds.iter().any(|kind| kind == &symbol.kind),
+            self.name.as_ref().map(|regex| regex.is_match(&symbol.name)),
+        )
     }
 }
 
@@ -356,27 +356,22 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
 /// One-based inclusive line range of a node. A node whose end position sits at
 /// column 0 of a later line (a trailing newline, e.g. C `#define`) does not
 /// occupy that line.
-fn line_range(node: Node<'_>) -> (usize, usize) {
+fn line_range(node: Node<'_>) -> Result<(usize, usize), AstError> {
     let start = node.start_position();
     let end = node.end_position();
-    let end_row = if end.column == 0 && end.row > start.row {
-        end.row - 1
-    } else {
-        end.row
-    };
-    (start.row + 1, end_row + 1)
+    wit_contracts::ast::span(start.row, end.row, end.column)
+        .ok_or_else(|| AstError::Parse("invalid tree-sitter source span".into()))
 }
 
 fn truncate_snippet(text: &str) -> String {
-    let first_line = text.lines().next().unwrap_or("").trim();
-    if first_line.len() <= MAX_SNIPPET_BYTES {
-        return first_line.to_string();
+    let first = text.lines().next().unwrap_or("").trim();
+    let end = wit_contracts::ast::prefix(first.as_bytes(), MAX_SNIPPET_BYTES, '…'.len_utf8())
+        .expect("the snippet limit includes space for an ellipsis");
+    if end == first.len() {
+        first.to_owned()
+    } else {
+        format!("{}…", &first[..end])
     }
-    let mut end = MAX_SNIPPET_BYTES;
-    while !first_line.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &first_line[..end])
 }
 
 /// Rust `impl` headers name both the trait and the type (`Display for Point`).
@@ -435,7 +430,7 @@ pub fn symbols(
         if name_text.is_empty() {
             continue;
         }
-        let (start_line, end_line) = line_range(def);
+        let (start_line, end_line) = line_range(def)?;
         let symbol = AstSymbol {
             kind: language.kind_label(def.kind()).to_string(),
             name: name_text,
@@ -459,7 +454,7 @@ pub fn symbols(
     for (start, end, symbol) in &mut found {
         while stack
             .last()
-            .is_some_and(|(_, parent_end, _)| *parent_end < *end || *parent_end <= *start)
+            .is_some_and(|(lo, hi, _)| !wit_contracts::ast::encloses(*lo, *hi, *start, *end))
         {
             stack.pop();
         }
@@ -511,7 +506,7 @@ pub fn run_query(
     while let Some(matched) = matches.next() {
         for capture in matched.captures() {
             let node = capture.node;
-            let (start_line, end_line) = line_range(node);
+            let (start_line, end_line) = line_range(node)?;
             out.push(AstCapture {
                 capture: capture_names
                     .get(capture.index as usize)
@@ -883,9 +878,22 @@ export abstract class Base { abstract go(): void; }
 
     #[test]
     fn signatures_are_truncated_on_char_boundaries() {
+        for width in 193..205 {
+            let text = format!("{}📦abc", "a".repeat(width));
+            let cut = truncate_snippet(&text);
+            assert!(cut.len() <= MAX_SNIPPET_BYTES);
+            if text.len() > MAX_SNIPPET_BYTES {
+                let prefix = cut.strip_suffix('…').unwrap();
+                assert!(text.starts_with(prefix));
+                assert!(
+                    cut.len() + text[prefix.len()..].chars().next().unwrap().len_utf8()
+                        > MAX_SNIPPET_BYTES
+                );
+            }
+        }
         let long = format!("fn {}() {{}}", "é".repeat(MAX_SNIPPET_BYTES));
         let found = symbols(AstLanguage::Rust, &long, &SymbolFilter::default()).unwrap();
         assert!(found[0].signature.ends_with('…'));
-        assert!(found[0].signature.len() <= MAX_SNIPPET_BYTES + '…'.len_utf8());
+        assert!(found[0].signature.len() <= MAX_SNIPPET_BYTES);
     }
 }

@@ -241,28 +241,27 @@ impl BlobCache {
         if self.entries.contains_key(&sha) {
             return Ok(());
         }
+        use wit_contracts::cache::{Admission, admit_blob};
         let size = bytes.len();
-        if size > self.budget {
-            return Err(SnapshotError::MemoryPressure(format!(
-                "blob {sha} is {size} bytes but memory budget is {} bytes",
-                self.budget
-            )));
-        }
-        while self.used + size > self.budget && !self.entries.is_empty() {
-            if let Some((evicted_sha, evicted)) = self.entries.pop_first() {
-                self.used = self.used.saturating_sub(evicted.len());
-                let _ = evicted_sha;
-            } else {
-                break;
+        self.used = loop {
+            match admit_blob(self.used, size, self.budget) {
+                Admission::Store(total) => break total,
+                Admission::TooLarge => {
+                    return Err(SnapshotError::MemoryPressure(format!(
+                        "blob {sha} is {size} bytes but memory budget is {} bytes",
+                        self.budget
+                    )));
+                }
+                Admission::Evict(needed) => {
+                    let (_, evicted) = self.entries.pop_first().ok_or_else(|| {
+                        SnapshotError::MemoryPressure(format!(
+                            "cannot free {needed} bytes for blob {sha}"
+                        ))
+                    })?;
+                    self.used -= evicted.len();
+                }
             }
-        }
-        if self.used + size > self.budget {
-            return Err(SnapshotError::MemoryPressure(format!(
-                "cannot cache blob {sha}: would exceed budget ({} used, {} budget)",
-                self.used, self.budget
-            )));
-        }
-        self.used += size;
+        };
         self.entries.insert(sha, bytes);
         Ok(())
     }
@@ -354,18 +353,38 @@ where
 {
     /// Fetch and decode a blob by SHA (used by MCP list metadata / read-by-oid).
     pub async fn blob_text_by_sha(&self, sha: &str, max_bytes: u64) -> SnapshotResult<String> {
-        if let Some(size) = self
+        let declared = self
             .nodes
             .values()
             .find(|node| node.sha == sha && node.kind == EntryKind::File)
-            .and_then(|node| node.size)
+            .and_then(|node| node.size);
+        self.text(sha, declared, max_bytes, &format!("blob {sha}"))
+            .await
+    }
+
+    async fn text(
+        &self,
+        sha: &str,
+        declared: Option<u64>,
+        max_bytes: u64,
+        label: &str,
+    ) -> SnapshotResult<String> {
+        if let Some(size) = declared
             && size > max_bytes
         {
             return Err(SnapshotError::OversizedBlob(format!(
-                "blob {sha} is {size} bytes (max {max_bytes})"
+                "{label} is {size} bytes (max {max_bytes})"
             )));
         }
-
+        let check_size = |size: usize| {
+            if wit_contracts::cache::readable(size, max_bytes) {
+                Ok(())
+            } else {
+                Err(SnapshotError::OversizedBlob(format!(
+                    "{label} is {size} bytes (max {max_bytes})"
+                )))
+            }
+        };
         let bytes = {
             let cache = self
                 .blobs
@@ -375,6 +394,7 @@ where
         };
 
         let bytes = if let Some(hit) = bytes {
+            check_size(hit.len())?;
             hit
         } else {
             let (status, body) = self
@@ -393,6 +413,14 @@ where
             }
             let blob: GitBlob = serde_json::from_str(&body)
                 .map_err(|err| SnapshotError::Other(format!("decode blob: {err}")))?;
+            if let Some(actual) = &blob.sha
+                && is_full_sha(sha)
+                && !wit_contracts::refs::same_commit(sha.as_bytes(), actual.as_bytes())
+            {
+                return Err(SnapshotError::Other(format!(
+                    "GitHub returned a different blob for {label}"
+                )));
+            }
             if blob.size > max_bytes {
                 return Err(SnapshotError::OversizedBlob(format!(
                     "blob {sha} is {} bytes (max {max_bytes})",
@@ -417,6 +445,12 @@ where
                     )));
                 }
             };
+            check_size(decoded.len())?;
+            if decoded.len() as u64 != blob.size {
+                return Err(SnapshotError::Other(format!(
+                    "decoded size disagrees with GitHub metadata for {label}"
+                )));
+            }
             let arc = Arc::new(decoded);
             let mut cache = self
                 .blobs
@@ -427,10 +461,10 @@ where
         };
 
         if bytes.contains(&0) {
-            return Err(SnapshotError::BinaryFile(format!("blob {sha}")));
+            return Err(SnapshotError::BinaryFile(label.to_owned()));
         }
         String::from_utf8(bytes.as_ref().clone())
-            .map_err(|_| SnapshotError::BinaryFile(format!("blob {sha} (not valid UTF-8)")))
+            .map_err(|_| SnapshotError::BinaryFile(format!("{label} (not valid UTF-8)")))
     }
 }
 
@@ -461,7 +495,7 @@ where
 
         let requested = branch
             .map(str::trim)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && *value != "HEAD")
             .unwrap_or(&repo_meta.default_branch)
             .to_string();
 
@@ -481,8 +515,14 @@ where
         let tree_sha = commit.commit.tree.sha.clone();
         let commit_sha = commit.sha;
 
-        self.open_tree(owner_repo, requested, commit_sha, tree_sha, None)
-            .await
+        let default = requested == repo_meta.default_branch;
+        let mut snapshot = self
+            .open_tree(owner_repo, requested, commit_sha, tree_sha, None)
+            .await?;
+        if default {
+            snapshot.provenance.resolved_ref = format!("refs/heads/{}", repo_meta.default_branch);
+        }
+        Ok(snapshot)
     }
 }
 
@@ -495,6 +535,13 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
         tree_sha: String,
         subtree: Option<(&str, &str)>,
     ) -> SnapshotResult<MemorySnapshot<C>> {
+        if is_full_sha(&requested)
+            && !wit_contracts::refs::same_commit(requested.as_bytes(), commit_sha.as_bytes())
+        {
+            return Err(SnapshotError::Other(format!(
+                "GitHub returned commit {commit_sha} for requested commit {requested}"
+            )));
+        }
         // A scoped read keeps the root tree in provenance while downloading
         // just the requested subtree. Restore repository-relative paths.
         let (prefix, index_sha) = subtree.unwrap_or(("", &tree_sha));
@@ -509,6 +556,14 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
         }
         let tree: GitTree = serde_json::from_str(&tree_body)
             .map_err(|err| SnapshotError::Other(format!("decode tree: {err}")))?;
+        if let Some(actual) = &tree.sha
+            && is_full_sha(index_sha)
+            && !wit_contracts::refs::same_commit(index_sha.as_bytes(), actual.as_bytes())
+        {
+            return Err(SnapshotError::Other(format!(
+                "GitHub returned a different tree for {owner_repo}@{commit_sha}"
+            )));
+        }
         if tree.truncated {
             return Err(SnapshotError::OversizedTree(format!(
                 "{owner_repo}@{commit_sha} recursive tree is truncated by GitHub; narrow the repo or raise limits out of band"
@@ -573,10 +628,12 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             );
         }
 
-        let resolved_ref = if is_full_sha(&requested) || requested.starts_with("refs/") {
+        // A /commits/{name} lookup can denote either a branch or a tag.
+        // Do not invent a branch name when only the commit is known.
+        let resolved_ref = if requested.starts_with("refs/") {
             requested.clone()
         } else {
-            format!("refs/heads/{requested}")
+            commit_sha.clone()
         };
 
         Ok(MemorySnapshot {
@@ -598,7 +655,7 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
 }
 
 fn is_full_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    wit_contracts::refs::full_sha(value.as_bytes())
 }
 
 impl<C> RepoSnapshot for MemorySnapshot<C>
@@ -616,68 +673,39 @@ where
             && let Some(node) = self.nodes.get(&base)
             && node.kind == EntryKind::File
         {
-            return Err(SnapshotError::NotAFile(format!(
-                "{base} is a file; list expects a directory"
-            )));
+            return Err(SnapshotError::Other(format!("{base} is not a directory")));
         }
 
         let mut dirs: BTreeMap<String, DirEntry> = BTreeMap::new();
         let mut files: BTreeMap<String, DirEntry> = BTreeMap::new();
 
         for (full_path, node) in &self.nodes {
-            let relative = if base.is_empty() {
-                full_path.as_str()
-            } else if let Some(rest) = full_path.strip_prefix(&base) {
-                rest.strip_prefix('/').unwrap_or("")
-            } else {
+            let Some((lo, hi)) = wit_contracts::paths::child(full_path.as_bytes(), base.as_bytes())
+            else {
                 continue;
             };
-            if relative.is_empty() {
-                continue;
-            }
-            if let Some((name, rest)) = relative.split_once('/') {
+            let name = &full_path[lo..hi];
+            if hi < full_path.len() || node.kind == EntryKind::Dir {
                 dirs.entry(name.to_string()).or_insert_with(|| DirEntry {
                     name: name.to_string(),
                     kind: EntryKind::Dir,
-                    path: if base.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!("{base}/{name}")
-                    },
+                    path: full_path[..hi].to_string(),
                     blob_sha: None,
                     size_bytes: None,
                     is_binary: false,
                 });
-                let _ = rest;
             } else {
-                match node.kind {
-                    EntryKind::Dir => {
-                        dirs.insert(
-                            relative.to_string(),
-                            DirEntry {
-                                name: relative.to_string(),
-                                kind: EntryKind::Dir,
-                                path: full_path.clone(),
-                                blob_sha: None,
-                                size_bytes: None,
-                                is_binary: false,
-                            },
-                        );
-                    }
-                    EntryKind::File => {
-                        files.insert(
-                            relative.to_string(),
-                            DirEntry {
-                                name: relative.to_string(),
-                                kind: EntryKind::File,
-                                path: full_path.clone(),
-                                blob_sha: Some(node.sha.clone()),
-                                size_bytes: node.size,
-                                is_binary: false,
-                            },
-                        );
-                    }
-                }
+                files.insert(
+                    name.to_string(),
+                    DirEntry {
+                        name: name.to_string(),
+                        kind: EntryKind::File,
+                        path: full_path.clone(),
+                        blob_sha: Some(node.sha.clone()),
+                        size_bytes: node.size,
+                        is_binary: false,
+                    },
+                );
             }
         }
 
@@ -689,6 +717,13 @@ where
     fn tree(&self, path: Option<&str>) -> SnapshotResult<TreeView> {
         let base = normalize_repo_path(path.unwrap_or(""));
         self.ensure_path_exists(&base)?;
+        if self
+            .nodes
+            .get(&base)
+            .is_some_and(|node| node.kind == EntryKind::File)
+        {
+            return Err(SnapshotError::Other(format!("{base} is not a directory")));
+        }
         let root = if base.is_empty() {
             ".".to_string()
         } else {
@@ -700,15 +735,7 @@ where
             if node.kind != EntryKind::File {
                 continue;
             }
-            let include = if base.is_empty() {
-                true
-            } else {
-                full_path == &base
-                    || full_path
-                        .strip_prefix(&base)
-                        .is_some_and(|rest| rest.starts_with('/'))
-            };
-            if !include {
+            if wit_contracts::paths::relative(full_path.as_bytes(), base.as_bytes()).is_none() {
                 continue;
             }
             entries.push(TreeEntry {
@@ -739,85 +766,13 @@ where
         if node.kind != EntryKind::File {
             return Err(SnapshotError::NotAFile(path));
         }
-        if let Some(size) = node.size
-            && size > self.limits.max_blob_bytes
-        {
-            return Err(SnapshotError::OversizedBlob(format!(
-                "{path} is {size} bytes (max {})",
-                self.limits.max_blob_bytes
-            )));
-        }
-
-        let bytes = {
-            let cache = self
-                .blobs
-                .lock()
-                .map_err(|_| SnapshotError::Other("blob cache lock poisoned".to_string()))?;
-            cache.get(&node.sha)
-        };
-
-        let bytes = if let Some(hit) = bytes {
-            hit
-        } else {
-            let (status, body) = self
-                .client
-                .get_json(&format!(
-                    "/repos/{}/git/blobs/{}",
-                    self.provenance.repo, node.sha
-                ))
-                .await?;
-            if status != 200 {
-                return Err(SnapshotError::from_status(
-                    status,
-                    &body,
-                    &self.provenance.repo,
-                ));
-            }
-            let blob: GitBlob = serde_json::from_str(&body)
-                .map_err(|err| SnapshotError::Other(format!("decode blob: {err}")))?;
-            if blob.size > self.limits.max_blob_bytes {
-                return Err(SnapshotError::OversizedBlob(format!(
-                    "{path} is {} bytes (max {})",
-                    blob.size, self.limits.max_blob_bytes
-                )));
-            }
-            let decoded = match blob.encoding.as_str() {
-                "base64" => {
-                    let cleaned: String = blob
-                        .content
-                        .chars()
-                        .filter(|ch| !ch.is_whitespace())
-                        .collect();
-                    STANDARD.decode(cleaned).map_err(|err| {
-                        SnapshotError::Other(format!("base64 decode failed for {path}: {err}"))
-                    })?
-                }
-                "utf-8" => blob.content.into_bytes(),
-                other => {
-                    return Err(SnapshotError::Other(format!(
-                        "unsupported blob encoding '{other}' for {path}"
-                    )));
-                }
-            };
-            let arc = Arc::new(decoded);
-            let mut cache = self
-                .blobs
-                .lock()
-                .map_err(|_| SnapshotError::Other("blob cache lock poisoned".to_string()))?;
-            cache.insert(node.sha.clone(), Arc::clone(&arc))?;
-            arc
-        };
-
-        let is_binary = bytes.contains(&0);
-        if is_binary {
-            return Err(SnapshotError::BinaryFile(path));
-        }
-        let text = String::from_utf8(bytes.as_ref().clone())
-            .map_err(|_| SnapshotError::BinaryFile(format!("{path} (not valid UTF-8)")))?;
+        let text = self
+            .text(&node.sha, node.size, self.limits.max_blob_bytes, &path)
+            .await?;
         Ok(FileContent {
             path,
             blob_sha: node.sha.clone(),
-            size_bytes: bytes.len() as u64,
+            size_bytes: text.len() as u64,
             text,
             is_binary: false,
         })
@@ -848,6 +803,7 @@ struct ShaOnly {
 
 #[derive(Debug, Deserialize)]
 struct GitTree {
+    sha: Option<String>,
     #[serde(default)]
     truncated: bool,
     tree: Vec<GitTreeEntry>,
@@ -864,6 +820,7 @@ struct GitTreeEntry {
 
 #[derive(Debug, Deserialize)]
 struct GitBlob {
+    sha: Option<String>,
     content: String,
     encoding: String,
     size: u64,

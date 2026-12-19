@@ -1,0 +1,78 @@
+# Executable command contracts
+
+Wit calls these Rust functions in production. Cargo erases their specifications
+and proofs. Verus checks the same function bodies, including arithmetic safety,
+indexing, loop invariants and termination. Each public function accepts every
+value of its input types. Invalid input must be handled in the function.
+
+Run `bash scripts/check_verus.sh` from the repository root. It needs Rustup,
+Node.js, curl and unzip. It installs Rust 1.100.1 if missing and uses Verus
+`0.2026.12.13.c2ee748` from `VERUS_BIN` or PATH. If neither is set, it downloads
+and checksum-checks the pinned release into a temporary directory on Linux or
+macOS. Ordinary builds need only Cargo and the dependencies in `Cargo.lock`.
+
+## What each command promises
+
+The table names the proved decisions used by each command. Aliases `s`, `c`,
+`t` and `grep` use the same handlers. The Code Mode methods dispatch to the
+same eight MCP operations. All paged operations use the shared cursor and
+envelope rules in `mcp.rs`.
+
+| Command or tool | Verified functions | Expected behavior |
+| --- | --- | --- |
+| `wit search` | `search::query`, `search::plan`, `search::page` | Keep normalized name, language and raw qualifiers in order. Bound requests to 100 results per page and 1,000 total. Keep a prefix in API order, stop without progress and retain incomplete status. |
+| `wit branches` | `refs::compare`, `refs::same_commit` | The default tip compares equal to itself. Merged means no unique commits. Use the first unique commit for creation time when available. Reject missing or inconsistent counts. |
+| `wit cache` | `cache::admit_blob`, `refs::reuse`, `refs::full_sha`, `refs::same_commit`, `refs::choose` | A forced refresh bypasses reuse. An allowed stale hit still requires matching identity and a published commit equal to local HEAD. Verify fetched pins before publication. Bound memory admission and compute the exact eviction deficit. |
+| `wit tree` | `paths::relative`, `paths::tree_depth` | Select complete path components. Given cumulative line counts, choose the deepest level that fits, clipping the root level if necessary. Zero disables the cap. |
+| `wit ls` | `paths::child` | Extract only the immediate child of a directory, excluding the directory itself and siblings with a shared name prefix. |
+| `wit cat` | `lines::offsets`, `lines::range`, `lines::excerpt`, `lines::advance`, `lines::batch`, `lines::charge`, `lines::cat_action` | Exact one-based inclusive intervals, clipped at EOF. Each file's intervals retain operand order and charge repeats. Reject invalid or over-budget batches. Squeeze adjacent blanks and give -b priority over -n. |
+| `wit rg` | `paths::relative`, `rg::windows`, `lines::around` | For increasing match indices, emit the exact union of requested context around the first permitted hits, once per source line, including context after the last hit. |
+| `wit sed` | `sed::select`, `sed::read`, `sed::replace` | Inclusive, stateful ranges account for skipped input lines and emit one change per closed range. A regex end starts on a later line. Both n and N consume one input and resume after the instruction. Honor nth and global substitutions. |
+| `wit head` | `lines::preview`, `lines::head`, `lines::offsets` | Select exactly the first N lines, preserving the original byte boundaries. Zero returns no lines. |
+| `wit tail` | `lines::preview`, `lines::tail`, `lines::offsets` | Select the final N lines or start at a one-based address. Addresses beyond EOF select nothing. |
+| `wit ast symbols` | `ast::span`, `ast::encloses`, `ast::keep`, `ast::uncovered`, `ast::fits`, `ast::prefix` | Convert spans, check strict containment, combine kind and name filters, suppress covered source lines and count framing bytes within the source cap. |
+| `wit ast query` | `ast::span`, `ast::prefix`, `ast::fits` | Convert half-open captures to inclusive lines without adding a line at column zero. Truncate UTF-8 snippets within the byte cap including the ellipsis. |
+| `wit skill load` | `skill::load` | Preserve embedded bytes and append LF only if absent. |
+| `wit skill install` | `skill::install` | Use the same canonical bytes and fixed suffix `wit-skill/SKILL.md` below the chosen root. |
+| `wit mcp` | `mcp::surface` | Select exactly one surface. Code Mode requires opt-in and the v2 host registry must have eight distinct names. |
+| `wit-mcp` | `mcp::surface` | Use the same direct or Code Mode selection as the subcommand. |
+| `wits` | `search::snippet_mode`, `search::show_line` | Compact snippets require snippet output and contain matching lines only. |
+| `wit_find_repositories` | `search::query`, `search::plan`, `search::page`, `lines::advance` | Keep the search prefix and bound page lookahead at GitHub's result cap. |
+| `wit_refs` | `refs::choose`, `refs::full_sha` | Qualified names cannot change namespace. Prefer a branch to a tag for ambiguous unqualified names. Only 40 hexadecimal digits qualify as a full commit ID. |
+| `wit_open` | `refs::snapshot_id`, `refs::same_commit`, `refs::reuse`, `refs::choose` | The session ID pairs the repository with its commit. A requested immutable pin and the returned commit must agree. Hexadecimal case is immaterial. |
+| `wit_list` | `paths::depth`, `mcp::allowed`, `mcp::resume` | Select descendants within the requested depth. Resume only a compatible operation, snapshot, version and argument set. |
+| `wit_search_code` | `paths::relative`, `lines::around`, `mcp::allowed` | Scope paths at component boundaries and clip symmetric context to the file, including zero context. |
+| `wit_read` | `cache::readable`, `lines::read_page`, `mcp::continuation`, `mcp::budget`, `mcp::page` | Return the requested page without repeats or gaps. Enforce the measured envelope cap, require forward progress and never wrap an offset. |
+| `wit_ast` | `ast::span`, `ast::prefix`, `ast::keep`, `ast::fits` | Apply the shared AST coordinates, snippet bounds, selection and file limits. |
+| `wit_context` | `mcp::merge`, `mcp::score`, `lines::around` | Merge only adjacent or overlapping evidence from one source. Preserve the exact union and keep the position bonus between 0 and 20. |
+| `code` | `mcp::allowed`, `mcp::charge` | Enforce the source byte bound and charge exactly one unit per permitted operation reservation without overflow. |
+
+## Proof boundary
+
+A contract describes the decision at the named function's interface. For
+example, `rg::windows` takes line indices from the regex engine, and proves the
+selected line set for any valid sequence of indices. It cannot tell whether
+a regex matched the right strings. Likewise, `refs::compare` consumes graph
+counts, `mcp::merge` consumes a source-identity comparison, and `mcp::page`
+consumes the byte count supplied by the serializer.
+
+The trusted boundary includes the Rust adapters, clap, Git and GitHub responses,
+tree-sitter, regex evaluation, the remaining sed interpreter, file and network
+I/O, rendering, serialization, locks, atomics and worker execution. Verus,
+its standard library, the solver and the Rust toolchain are trusted. The
+contracts do not establish end-to-end correctness of those components.
+Run `cargo test --workspace` to exercise the adapters, including local Git
+remotes, mock HTTP, both MCP surfaces and the command inventory. The separate
+Lean proofs under `formal/` cover the modeled cache and deployment invariants.
+
+## Changing a command
+
+1. Write the intended rule and its edge cases in the table and the function's
+   `ensures` clause. Keep the executable implementation inside `verus!`.
+2. Route the command through that function. Add independent examples or an
+   exhaustive small-domain test, plus a regression at the adapter boundary.
+3. Add a well-typed incorrect body to `scripts/check_verus.mjs`. The verifier
+   must reject that body on its postcondition. A compilation error fails the check.
+4. Run the Verus check and workspace tests. The check requires a whole-crate
+   run with `--no-cheating` and checks the executable proof list against this
+   table. The CLI tests compare the rows to public commands and the MCP registry.

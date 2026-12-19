@@ -1,0 +1,12 @@
+[package]
+name = "wit-contracts"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Executable, Verus-checked command semantics shared by Wit adapters"
+
+[dependencies]
+vstd = "=0.0.0-2026-12-13-1030"
+
+[package.metadata.verus]
+verify = true

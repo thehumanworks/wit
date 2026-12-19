@@ -552,7 +552,9 @@ group up to eight files per request and pin subsequent groups to the same
 commit. See the [range benchmark](benchmarks/navigation/README.md#follow-up-reading-several-locations-at-once).
 
 For one file, use `cat -n --lines START-END` or omit `--lines` for the file
-itself. Single-file reads print a continuation hint when truncated.
+itself. Single-file reads preserve line endings, including a missing final
+newline. The same applies to `head` and `tail`, where `-n 0` prints nothing.
+Single-file reads print a continuation hint when truncated.
 Without `--ranges`, filenames containing colons remain literal.
 
 ```bash
@@ -592,7 +594,9 @@ Java and C. Use `rg` for other languages and for references.
 ### rg
 
 `wit grep` is an alias for `wit rg`. Both recurse by default. Add `--heading`
-to print each path once, with `N:` for matches and `N-` for context.
+to print each path once, with `N:` for matches and `N-` for context. `-m` counts matches
+across the repository in path order. Overlapping context appears once and
+`-A` still includes lines after the last permitted match.
 
 Search file contents (ripgrep-style). Pass the repository with `-r` / `--repo` (`owner/repo`). Use `-l` to find files, `-g` to filter by type.
 
@@ -691,10 +695,19 @@ crates/wit/src/
 └── gitops/          # Bare-repo cache, tree, ls, cat, rg, head, tail
     └── cloud.rs     # Shared cloud pack cache fill source (ADR 0009)
 
+crates/wit-contracts/ # Rust command semantics verified with Verus
 crates/wits/         # grep.app client + `wits` binary; shared result printing
 services/wit-cache/  # Cloudflare Worker behind WIT_CACHE_URL (R2 packs, lazy fills)
 formal/              # Lean 4 proofs of ADR 0002/0009 invariants (ADR 0010)
 ```
+
+### Command contracts
+
+The CLI and MCP server share [executable Verus contracts](crates/wit-contracts/README.md).
+Run `bash scripts/check_verus.sh` to verify their postconditions and check that
+each rejects an intentionally incorrect implementation. The coverage table
+lists the decisions proved for each command and the external components
+covered by integration tests. Normal Cargo builds do not require Verus.
 
 ## Dependencies
 

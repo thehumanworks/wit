@@ -1,5 +1,5 @@
+use anyhow::Context;
 use clap::Parser;
-use colored::Colorize;
 use wits::RepoListMetric;
 use wits::client::GrepClient;
 
@@ -39,6 +39,8 @@ struct SearchCli {
 async fn main() -> anyhow::Result<()> {
     let cli = SearchCli::parse();
 
+    let compact = wit_contracts::search::snippet_mode(cli.with_snippets, cli.compact)
+        .context("--compact requires --with-snippets")?;
     let client = GrepClient::new();
     let repos = client
         .repo_search(
@@ -50,16 +52,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .await?;
 
-    if !cli.with_snippets && repos.is_empty() {
-        println!("{}", "No repositories found.".yellow());
-        return Ok(());
-    }
-
-    wits::print_search_results(
-        &repos,
-        cli.with_snippets,
-        cli.compact,
-        RepoListMetric::CodeHits,
-    );
+    wits::print_search_results(&repos, cli.with_snippets, compact, RepoListMetric::CodeHits);
     Ok(())
 }

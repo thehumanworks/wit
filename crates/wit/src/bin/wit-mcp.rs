@@ -1,7 +1,8 @@
 use anyhow::Context;
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use wit::gitops::ops::{CacheBranchSelection, revalidate_github_repo};
+use wit::mcp::McpMode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -16,14 +17,6 @@ struct ServeArgs {
     /// MCP tool surface to expose
     #[arg(long, value_enum, default_value = "direct")]
     mode: McpMode,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-enum McpMode {
-    /// Recommended default: eight snapshot-first repository tools
-    Direct,
-    /// Experimental: one bounded native JavaScript code tool
-    Code,
 }
 
 #[tokio::main]
@@ -43,15 +36,10 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         StartupMode::Worker => wit_quickjs_spike::worker::run_worker_process().await,
-        StartupMode::Serve(McpMode::Direct, hostname) => {
+        StartupMode::Serve(mode, hostname) => {
             wit_snapshot::auth::configure_host(hostname.as_deref())?;
             init_tracing();
-            wit::mcp::serve_stdio().await
-        }
-        StartupMode::Serve(McpMode::Code, hostname) => {
-            wit_snapshot::auth::configure_host(hostname.as_deref())?;
-            init_tracing();
-            wit::codemode::serve_stdio_with_worker(std::env::current_exe()?).await
+            wit::mcp::serve_mode(mode).await
         }
     }
 }

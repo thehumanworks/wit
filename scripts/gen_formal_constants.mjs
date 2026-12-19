@@ -413,7 +413,7 @@ if (new Set(fillOrders).size !== 1) fail(`${opsRel}: recache_repo and refresh_re
 match(
   opsRel,
   body(opsRel, ops, "recache_repo\\(", "recache_repo"),
-  /if cloud::fill_from_cloud\([\s\S]*?\) \{[\s\S]*?return Ok\(\(repo, FillSource::Cloud\)\);\s*\}\s*clone_from_github\(/,
+  /if cloud::fill_from_cloud\([\s\S]*?\) \{[\s\S]*?return Ok\(\(repo, FillSource::Cloud\)\);\s*\}\s*let repo = clone_from_github\([^;]*\?;\s*verify_fetched_head\(&repo, expected_sha\)\?;/,
   "recache_repo returning the verified cloud fill before cloning",
 );
 match(
@@ -427,7 +427,7 @@ for (const [fn, fill] of [
   ["cache_github_repo_target_with_context(", "refresh_repo_with_context("],
 ]) {
   const src = body(opsRel, ops, fn.replace("(", "\\("), fn);
-  const warm = src.search(/if cache_path\.exists\(\)\s*&& !mode\.is_force_invalidate\(\)/);
+  const warm = src.search(/if let Some\(repo\) = reusable_branch\(mode, resolved, &metadata, &cache_path\)/);
   const served = src.indexOf("return Ok(repo);");
   const filled = src.indexOf(fill);
   if (warm < 0 || served < warm || filled < served) {
@@ -443,6 +443,7 @@ const cliRel = "crates/wit/src/cli.rs";
 const cli = read(cliRel);
 const memorySources = [
   read("crates/wit/src/snapshot/memory_ops.rs"),
+  read("crates/wit/src/snapshot/branches.rs"),
   read("crates/wit-snapshot/src/memory.rs"),
   body(cliRel, cli, "open_memory_snapshot\\(", "open_memory_snapshot"),
 ].map(stripComments);

@@ -3,14 +3,11 @@
 //! These operate on an in-RAM [`MemorySnapshot`] and never write `WIT_CACHE_DIR`.
 
 use crate::gitops::ops::{
-    BlobWalkOptions, BranchCreatedSource, BranchMetadata, GrepMatch, GrepOptions, GrepResult,
-    IgnoreMatcher, path_glob, path_under_prefix, search_with_matcher,
+    BlobWalkOptions, GrepMatch, GrepOptions, GrepResult, IgnoreMatcher, path_glob,
+    path_under_prefix, search_with_matcher,
 };
 use futures_util::{StreamExt, stream};
-use wit_snapshot::{
-    EntryKind, GitHubHttpClient, MemorySnapshot, RepoSnapshot, ReqwestGitHubClient, SnapshotResult,
-    split_owner_repo,
-};
+use wit_snapshot::{EntryKind, GitHubHttpClient, MemorySnapshot, RepoSnapshot};
 
 fn missing_path<C>(snap: &MemorySnapshot<C>, path: &str, dirs: bool) -> anyhow::Error {
     let candidates = snap
@@ -198,18 +195,41 @@ async fn scan_text<C: GitHubHttpClient + 'static>(
     Ok(false)
 }
 
-pub fn head_from_text(content: &str, count: usize, number: bool) -> String {
-    let selected: Vec<&str> = content.lines().take(count).collect();
-    if number {
-        selected
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{:>6}  {}", i + 1, line))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        selected.join("\n")
+/// Preserve exact source terminators for CLI output. In particular, a
+/// single blank line and no lines at all are different results.
+pub fn preview_text(
+    content: &str,
+    count: usize,
+    tail: bool,
+    from: Option<usize>,
+    number: bool,
+) -> String {
+    use std::fmt::Write;
+    let preview = wit_contracts::lines::preview(content.as_bytes(), tail, count, from);
+    let selected = &content[preview.start..preview.stop];
+    if !number {
+        return selected.to_string();
     }
+    let mut output = String::new();
+    for (index, line) in selected.split_inclusive('\n').enumerate() {
+        write!(output, "{:>6}  {line}", preview.skipped + index + 1).unwrap();
+    }
+    output
+}
+
+// The public text helpers historically omit the final line terminator.
+fn preview_body(mut text: String) -> String {
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    text
+}
+
+pub fn head_from_text(content: &str, count: usize, number: bool) -> String {
+    preview_body(preview_text(content, count, false, None, number))
 }
 
 pub fn tail_from_text(
@@ -218,25 +238,7 @@ pub fn tail_from_text(
     from_line: Option<usize>,
     number: bool,
 ) -> String {
-    let all_lines: Vec<&str> = content.lines().collect();
-    let total = all_lines.len();
-    let (selected, start_line_num): (Vec<&str>, usize) = if let Some(start) = from_line {
-        let skip = start.saturating_sub(1);
-        (all_lines.into_iter().skip(skip).collect(), start)
-    } else {
-        let skip = total.saturating_sub(count);
-        (all_lines.into_iter().skip(skip).collect(), skip + 1)
-    };
-    if number {
-        selected
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{:>6}  {}", start_line_num + i, line))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        selected.join("\n")
-    }
+    preview_body(preview_text(content, count, true, from_line, number))
 }
 
 /// Filter snapshot list/tree paths by `--ignore` (same semantics as disk).
@@ -252,154 +254,14 @@ where
         .collect())
 }
 
-/// List remote branches via the GitHub REST API (no git clone / WIT_CACHE_DIR).
-pub async fn list_remote_branches_api(owner_repo: &str) -> anyhow::Result<Vec<BranchMetadata>> {
-    let (owner, name) = split_owner_repo(owner_repo).map_err(|err| anyhow::anyhow!(err))?;
-    let owner_repo = format!("{owner}/{name}");
-    let client = ReqwestGitHubClient::from_env().map_err(|err| anyhow::anyhow!(err))?;
-
-    let (status, repo_body) = client
-        .get_json(&format!("/repos/{owner_repo}"))
-        .await
-        .map_err(|err| anyhow::anyhow!(err))?;
-    if status == 404 {
-        anyhow::bail!("repository '{owner_repo}' was not found");
-    }
-    if status == 403 {
-        anyhow::bail!("GitHub API rejected listing branches for '{owner_repo}' (HTTP 403)");
-    }
-    if !(200..300).contains(&status) {
-        anyhow::bail!("GitHub API /repos/{owner_repo} returned HTTP {status}");
-    }
-    let repo_json: serde_json::Value = serde_json::from_str(&repo_body)?;
-    let default_branch = repo_json
-        .get("default_branch")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("repository response missing default_branch"))?
-        .to_string();
-
-    let mut branches_json = Vec::new();
-    let mut page = 1u32;
-    loop {
-        let path = format!("/repos/{owner_repo}/branches?per_page=100&page={page}");
-        let (status, body) = client
-            .get_json(&path)
-            .await
-            .map_err(|err| anyhow::anyhow!(err))?;
-        if !(200..300).contains(&status) {
-            anyhow::bail!("GitHub API list branches returned HTTP {status}");
-        }
-        let page_items: Vec<serde_json::Value> = serde_json::from_str(&body)?;
-        let count = page_items.len();
-        branches_json.extend(page_items);
-        if count < 100 {
-            break;
-        }
-        page += 1;
-        if page > 20 {
-            break;
-        }
-    }
-    if branches_json.is_empty() {
-        anyhow::bail!("remote did not list any branches");
-    }
-
-    let mut branches = Vec::with_capacity(branches_json.len());
-    for item in branches_json {
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("branch entry missing name"))?
-            .to_string();
-        let commit = item
-            .get("commit")
-            .ok_or_else(|| anyhow::anyhow!("branch entry missing commit"))?;
-        let tip_sha = commit
-            .get("sha")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let tip_commit = commit
-            .get("commit")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let tip_author = tip_commit
-            .pointer("/author/name")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                tip_commit
-                    .pointer("/committer/name")
-                    .and_then(|v| v.as_str())
-            })
-            .unwrap_or("")
-            .to_string();
-        let tip_time = tip_commit
-            .pointer("/author/date")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                tip_commit
-                    .pointer("/committer/date")
-                    .and_then(|v| v.as_str())
-            })
-            .unwrap_or("")
-            .to_string();
-
-        let is_default = name == default_branch;
-        let (ahead, behind, merged) = if is_default {
-            (0usize, 0usize, true)
-        } else {
-            compare_ahead_behind(&client, &owner_repo, &default_branch, &name)
-                .await
-                .unwrap_or_default()
-        };
-
-        branches.push(BranchMetadata {
-            is_default,
-            name,
-            tip_sha,
-            tip_author,
-            tip_time: tip_time.clone(),
-            ahead,
-            behind,
-            merged,
-            created_time: tip_time,
-            created_source: BranchCreatedSource::TipCommitFallback,
-        });
-    }
-
-    branches.sort_by(|left, right| {
-        right
-            .is_default
-            .cmp(&left.is_default)
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    Ok(branches)
-}
-
-async fn compare_ahead_behind(
-    client: &ReqwestGitHubClient,
-    owner_repo: &str,
-    base: &str,
-    head: &str,
-) -> SnapshotResult<(usize, usize, bool)> {
-    let path = format!("/repos/{owner_repo}/compare/{base}...{head}");
-    let (status, body) = client.get_json(&path).await?;
-    if !(200..300).contains(&status) {
-        return Ok((0, 0, false));
-    }
-    let json: serde_json::Value = serde_json::from_str(&body)
-        .map_err(|err| wit_snapshot::SnapshotError::Other(err.to_string()))?;
-    let ahead = json.get("ahead_by").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let behind = json.get("behind_by").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    Ok((ahead, behind, ahead == 0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gitops::ops::GrepOptions;
     use std::sync::Arc;
-    use wit_snapshot::{MemoryBackendLimits, ReqwestGitHubClient, snapshot_from_tree_json};
+    use wit_snapshot::{
+        MemoryBackendLimits, ReqwestGitHubClient, SnapshotResult, snapshot_from_tree_json,
+    };
 
     fn fixture_snapshot() -> MemorySnapshot<ReqwestGitHubClient> {
         let tree = serde_json::json!({

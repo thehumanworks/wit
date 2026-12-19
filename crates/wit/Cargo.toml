@@ -16,6 +16,7 @@ name = "wit-mcp"
 path = "src/bin/wit-mcp.rs"
 
 [dependencies]
+wit-contracts = { path = "../wit-contracts" }
 wits = { path = "../wits" }
 wit-snapshot = { path = "../wit-snapshot", features = ["http"] }
 anyhow.workspace = true

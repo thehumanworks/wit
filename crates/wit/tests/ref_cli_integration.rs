@@ -352,6 +352,10 @@ fn wit_command(fx: &Fixture, args: &[&str]) -> Command {
 }
 
 fn fixture() -> anyhow::Result<Fixture> {
+    fixture_with_text("line1\nline2\nline3\nline4\nline5\n")
+}
+
+fn fixture_with_text(text: &str) -> anyhow::Result<Fixture> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let worktree = root.join("worktree");
@@ -381,10 +385,7 @@ fn fixture() -> anyhow::Result<Fixture> {
     std::fs::write(worktree.join("VERSION"), "2\n")?;
     std::fs::write(worktree.join("NEW_IN_2"), "later\n")?;
     std::fs::create_dir_all(worktree.join("src"))?;
-    std::fs::write(
-        worktree.join("src/lines.txt"),
-        "line1\nline2\nline3\nline4\nline5\n",
-    )?;
+    std::fs::write(worktree.join("src/lines.txt"), text)?;
     commit_all(&worktree, "v2")?;
     let main_sha = git_stdout(&["rev-parse", "HEAD"], &worktree)?;
 
@@ -588,5 +589,83 @@ fn cat_ranges_limit_is_shared_across_requested_windows() -> anyhow::Result<()> {
     assert!(fits.status.success() && full.status.success());
     assert_eq!(stdout(&fits), stdout(&full));
     assert!(stdout(&fits).ends_with("src/lines.txt:2-3\nline2\nline3\n"));
+    Ok(())
+}
+
+#[test]
+fn line_commands_preserve_source_boundaries_and_numbering() -> anyhow::Result<()> {
+    let source = "α\r\n\n\nlast";
+    let fx = fixture_with_text(source)?;
+    for (args, expected) in [
+        (vec!["head", "-n", "0"], ""),
+        (vec!["tail", "-n", "0"], ""),
+        (vec!["tail", "-p", "5"], ""),
+        (vec!["tail", "-n", "1"], "last"),
+        (vec!["head", "-n", "2"], "α\r\n\n"),
+        (
+            vec!["tail", "-p", "0", "-N"],
+            "     1  α\r\n     2  \n     3  \n     4  last",
+        ),
+        (vec!["cat"], source),
+        (vec!["cat", "-ns"], "     1  α\r\n     2  \n     4  last"),
+        (vec!["cat", "-nbs"], "     1  α\r\n\n     2  last"),
+        (vec!["cat", "--lines", "2-4"], "\n\nlast"),
+    ] {
+        let mut cmd = args.clone();
+        cmd.extend(["owner/repo", "src/lines.txt"]);
+        assert_eq!(stdout(&run_wit(&fx, &cmd)?), expected, "{args:?}");
+    }
+    let all = run_wit(&fx, &["cat", "-bA", "owner/repo", "src/lines.txt"])?;
+    let separate = run_wit(&fx, &["cat", "-bET", "owner/repo", "src/lines.txt"])?;
+    assert_eq!(all.stdout, separate.stdout);
+    let empty = fixture_with_text("")?;
+    for name in ["head", "tail", "cat"] {
+        assert_eq!(
+            stdout(&run_wit(&empty, &[name, "owner/repo", "src/lines.txt"])?),
+            ""
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn directory_commands_require_directories_and_accept_relative_paths() -> anyhow::Result<()> {
+    let fx = fixture()?;
+    for cmd in ["ls", "tree"] {
+        for path in ["src", "./src/", "/src/"] {
+            let result = stdout(&run_wit(&fx, &[cmd, "owner/repo", path])?);
+            assert!(
+                result.contains("lines.txt") && !result.contains("VERSION"),
+                "{result}"
+            );
+        }
+        let file = wit_command(&fx, &[cmd, "owner/repo", "VERSION"]).output()?;
+        assert!(!file.status.success());
+        assert!(String::from_utf8_lossy(&file.stderr).contains("not a directory"));
+    }
+    Ok(())
+}
+
+#[test]
+fn rg_caps_hits_but_keeps_disjoint_context_and_trailing_whitespace() -> anyhow::Result<()> {
+    let fx = fixture_with_text("one \nHIT  \nthree\t\nHIT\nfive\nsix\nseven\nHIT\neof")?;
+    for (options, expected) in [
+        (vec!["-m", "1", "-A", "2"], "2:HIT  \n3-three\t\n4-HIT\n"),
+        (
+            vec!["-C", "1"],
+            "1-one \n2:HIT  \n3-three\t\n4:HIT\n5-five\n--\n7-seven\n8:HIT\n9-eof\n",
+        ),
+        (vec!["-m", "0"], ""),
+    ] {
+        let mut args = vec!["rg", "--heading"];
+        args.extend(options);
+        args.extend(["HIT", "owner/repo", "src"]);
+        let result = stdout(&run_wit(&fx, &args)?);
+        assert_eq!(
+            result.strip_prefix("src/lines.txt\n").unwrap_or(&result),
+            expected,
+            "{args:?}"
+        );
+    }
     Ok(())
 }

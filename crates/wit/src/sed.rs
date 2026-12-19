@@ -171,7 +171,7 @@ struct SedRuntime<'a> {
     program: &'a SedProgram,
     quiet: bool,
     allow_file_io: bool,
-    range_active: Vec<bool>,
+    ranges: Vec<wit_contracts::sed::RangeState>,
     substituted: bool,
     output: String,
     hold_space: String,
@@ -184,7 +184,11 @@ impl<'a> SedRuntime<'a> {
             program,
             quiet: options.quiet,
             allow_file_io: options.allow_file_io,
-            range_active: vec![false; program.commands.len()],
+            ranges: program
+                .commands
+                .iter()
+                .map(|_| wit_contracts::sed::RangeState::Waiting)
+                .collect(),
             substituted: false,
             output: String::new(),
             hold_space: String::new(),
@@ -202,7 +206,7 @@ impl<'a> SedRuntime<'a> {
             next_idx += 1;
             let mut current_line_num = next_idx;
             let mut append_queue: Vec<String> = Vec::new();
-            let mut auto_print = !self.quiet;
+            let auto_print = !self.quiet;
             self.substituted = false;
 
             'cycle: loop {
@@ -218,33 +222,22 @@ impl<'a> SedRuntime<'a> {
                         continue;
                     }
 
-                    if matches!(command.kind, CommandKind::BlockStart) {
-                        let applies = self.command_applies(
-                            command,
-                            &pattern,
-                            current_line_num,
-                            total_lines,
-                            cmd_index,
-                        )?;
-                        if !applies {
-                            if let Some(end_idx) = self.program.blocks.get(&cmd_index) {
-                                cmd_index = end_idx + 1;
-                                continue;
-                            }
-                            bail!("block start without matching end");
-                        }
-                        cmd_index += 1;
-                        continue;
-                    }
-
-                    if !self.command_applies(
+                    let selection = self.select_command(
                         command,
                         &pattern,
                         current_line_num,
                         total_lines,
                         cmd_index,
-                    )? {
-                        cmd_index += 1;
+                    );
+                    if !selection.apply {
+                        if matches!(command.kind, CommandKind::BlockStart) {
+                            let end = self.program.blocks.get(&cmd_index).ok_or_else(|| {
+                                anyhow::anyhow!("block start without matching end")
+                            })?;
+                            cmd_index = end + 1;
+                        } else {
+                            cmd_index += 1;
+                        }
                         continue;
                     }
 
@@ -264,10 +257,8 @@ impl<'a> SedRuntime<'a> {
                         CommandKind::DeleteFirst => {
                             if let Some(pos) = pattern.find('\n') {
                                 pattern = pattern[(pos + 1)..].to_string();
-                                self.flush_append(&mut append_queue);
-                                append_queue.clear();
-                                auto_print = !self.quiet;
-                                self.substituted = false;
+                                // D restarts with the rest of the same pattern. No
+                                // input read, so retain queued appends and the t flag.
                                 restart_cycle = true;
                                 print_at_end = false;
                                 break;
@@ -309,8 +300,8 @@ impl<'a> SedRuntime<'a> {
                             }
                         }
                         CommandKind::Change(text) => {
-                            for line in text.split('\n') {
-                                self.print_text(line);
+                            if selection.emit_change {
+                                self.print_text(text);
                             }
                             self.flush_append(&mut append_queue);
                             print_at_end = false;
@@ -336,55 +327,47 @@ impl<'a> SedRuntime<'a> {
                             pattern = self.hold_space.clone();
                         }
                         CommandKind::AppendHold => {
-                            if !self.hold_space.is_empty() {
-                                if !pattern.is_empty() {
-                                    pattern.push('\n');
-                                }
-                                pattern.push_str(&self.hold_space);
-                            }
+                            pattern.push('\n');
+                            pattern.push_str(&self.hold_space);
                         }
                         CommandKind::SetHold => {
                             self.hold_space = pattern.clone();
                         }
                         CommandKind::AddHold => {
-                            if !self.hold_space.is_empty() {
-                                self.hold_space.push('\n');
-                            }
+                            self.hold_space.push('\n');
                             self.hold_space.push_str(&pattern);
                         }
                         CommandKind::Exchange => {
                             std::mem::swap(&mut pattern, &mut self.hold_space);
                         }
-                        CommandKind::Next => {
-                            if auto_print {
+                        CommandKind::Next | CommandKind::NextAppend => {
+                            let append = matches!(command.kind, CommandKind::NextAppend);
+                            let step = wit_contracts::sed::read(
+                                next_idx,
+                                total_lines,
+                                cmd_index,
+                                self.program.commands.len(),
+                                append,
+                                self.quiet,
+                            );
+                            if step.print {
                                 self.print_pattern(&pattern);
                             }
                             self.flush_append(&mut append_queue);
-                            if next_idx >= total_lines {
+                            let Some(source) = step.source else {
                                 return Ok(exit_code);
+                            };
+                            if append {
+                                pattern.push('\n');
+                                pattern.push_str(&lines[source]);
+                            } else {
+                                pattern.clone_from(&lines[source]);
                             }
-                            pattern = lines[next_idx].clone();
-                            next_idx += 1;
+                            next_idx = source + 1;
                             current_line_num = next_idx;
-                            append_queue.clear();
-                            auto_print = !self.quiet;
                             self.substituted = false;
-                            restart_cycle = true;
-                            print_at_end = false;
-                            break;
-                        }
-                        CommandKind::NextAppend => {
-                            if next_idx >= total_lines {
-                                if auto_print {
-                                    self.print_pattern(&pattern);
-                                }
-                                self.flush_append(&mut append_queue);
-                                return Ok(exit_code);
-                            }
-                            pattern.push('\n');
-                            pattern.push_str(&lines[next_idx]);
-                            next_idx += 1;
-                            current_line_num = next_idx;
+                            cmd_index = step.resume;
+                            continue;
                         }
                         CommandKind::PrintLineNumber => {
                             self.print_text(&current_line_num.to_string());
@@ -442,63 +425,39 @@ impl<'a> SedRuntime<'a> {
         Ok(exit_code)
     }
 
-    fn command_applies(
+    fn select_command(
         &mut self,
         command: &Command,
         pattern: &str,
         line_num: usize,
         total_lines: usize,
         cmd_index: usize,
-    ) -> Result<bool> {
-        let mut applies = match &command.address {
-            None => true,
-            Some(range) => match &range.end {
-                None => self.address_matches(&range.start, pattern, line_num, total_lines),
-                Some(_end) => {
-                    let active = self.range_active.get(cmd_index).copied().unwrap_or(false);
-                    if !active {
-                        if self.address_matches(&range.start, pattern, line_num, total_lines) {
-                            self.range_active[cmd_index] = true;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        true
-                    }
-                }
-            },
+    ) -> wit_contracts::sed::Selection {
+        use wit_contracts::sed::{End, Start};
+        let start = match command.address.as_ref().map(|range| &range.start) {
+            None => Start::Test(true),
+            Some(Address::Line(n)) => Start::Number(*n),
+            Some(Address::Last) => Start::Test(line_num == total_lines),
+            Some(Address::Regex(re)) => Start::Test(re.is_match(pattern)),
         };
-
-        if let Some(range) = &command.address
-            && range.end.is_some()
+        let end = match command
+            .address
+            .as_ref()
+            .and_then(|range| range.end.as_ref())
         {
-            let active = self.range_active.get(cmd_index).copied().unwrap_or(false);
-            if active
-                && self.address_matches(range.end.as_ref().unwrap(), pattern, line_num, total_lines)
-            {
-                self.range_active[cmd_index] = false;
-            }
-        }
-
-        if command.negate {
-            applies = !applies;
-        }
-        Ok(applies)
-    }
-
-    fn address_matches(
-        &self,
-        address: &Address,
-        pattern: &str,
-        line_num: usize,
-        total_lines: usize,
-    ) -> bool {
-        match address {
-            Address::Line(target) => line_num == *target,
-            Address::Last => line_num == total_lines,
-            Address::Regex(regex) => regex.is_match(pattern),
-        }
+            None => End::Single,
+            Some(Address::Line(n)) => End::Number(*n),
+            Some(Address::Last) => End::Last,
+            Some(Address::Regex(re)) => End::Pattern(re.is_match(pattern)),
+        };
+        wit_contracts::sed::select(
+            &mut self.ranges[cmd_index],
+            start,
+            end,
+            line_num,
+            line_num == total_lines,
+            command.negate,
+        )
     }
 
     fn apply_substitute(&self, pattern: &str, subst: &Substitute) -> Result<(String, bool, bool)> {
@@ -509,27 +468,14 @@ impl<'a> SedRuntime<'a> {
         for caps in subst.regex.captures_iter(pattern) {
             let m = caps.get(0).unwrap();
             match_index += 1;
-            let should_replace = match subst.occurrence {
-                Some(target) => match_index == target,
-                None => {
-                    if subst.global {
-                        true
-                    } else {
-                        !replaced
-                    }
-                }
-            };
-
-            if should_replace {
+            if wit_contracts::sed::replace(match_index, subst.occurrence, subst.global) {
                 result.push_str(&pattern[last_end..m.start()]);
                 result.push_str(&apply_replacement(&subst.replacement, &caps));
                 last_end = m.end();
                 replaced = true;
-                if subst.occurrence.is_some() && match_index == subst.occurrence.unwrap() {
+                if !subst.global {
                     break;
                 }
-            } else if subst.occurrence.is_some() && match_index > subst.occurrence.unwrap() {
-                break;
             }
         }
 
@@ -766,6 +712,9 @@ impl Parser {
         };
         if ch.is_ascii_digit() {
             let number = self.parse_number()?;
+            if number == 0 {
+                bail!("line addresses start at 1");
+            }
             return Ok(Some(Address::Line(number)));
         }
         if ch == '$' {
@@ -824,6 +773,9 @@ impl Parser {
                 }
                 Some(ch) if ch.is_ascii_digit() => {
                     let number = self.parse_number()?;
+                    if number == 0 || occurrence.is_some() {
+                        bail!("expected one positive substitution occurrence");
+                    }
                     occurrence = Some(number);
                 }
                 _ => break,
@@ -1361,5 +1313,53 @@ mod tests {
     fn test_translate_length_mismatch() {
         let result = parse_script(&["y/ab/xyz/".to_string()]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn inclusive_addresses_and_changes() {
+        let lines = "x\nb\nx\nd\n";
+        assert_eq!(run_script("/x/,/x/p", lines, true), "x\nb\nx\n");
+        assert_eq!(run_script("/x/,/x/!p", lines, true), "d\n");
+        assert_eq!(run_script("3,1p", lines, true), "x\n");
+        assert_eq!(run_script("2,2p", lines, true), "b\n");
+        assert_eq!(run_script("2,3c\\changed", lines, false), "x\nchanged\nd\n");
+        assert_eq!(run_script("2,$c\\changed", lines, false), "x\nchanged\n");
+        assert_eq!(
+            run_script("2,3!c\\changed", lines, false),
+            "changed\nb\nx\nchanged\n"
+        );
+    }
+
+    #[test]
+    fn next_consumes_exactly_one_line_and_resumes_after_instruction() {
+        let lines = "1\n2\n3\n4\n5\n";
+        assert_eq!(run_script("n;p", lines, true), "2\n4\n");
+        assert_eq!(run_script("n;=", lines, false), "1\n2\n2\n3\n4\n4\n5\n");
+        assert_eq!(run_script("s/1/x/;N;t;p", "1\n2\n", true), "x\n2\n");
+    }
+
+    #[test]
+    fn numeric_ranges_survive_reads_that_skip_an_endpoint() {
+        let input = "a\nb\nc\nd\ne\nf\n";
+        assert_eq!(run_script("1,2{n;p;}", input, true), "b\n");
+        assert_eq!(run_script("2,3!n;p", input, true), "b\nc\ne\n");
+        assert_eq!(run_script("n;1,3p", input, true), "b\n");
+        assert_eq!(run_script("n;1,1p", input, true), "");
+        assert_eq!(run_script("n;1,/d/p", input, true), "b\nd\n");
+    }
+
+    #[test]
+    fn hold_operations_always_insert_a_separator() {
+        assert_eq!(run_script("H;g;p", "a\n", true), "\na\n");
+        assert_eq!(run_script("G;p", "a\n", true), "a\n\n");
+    }
+
+    #[test]
+    fn occurrence_and_global_select_a_suffix() {
+        assert_eq!(run_script("s/a/b/2g", "aaaa\n", false), "abbb\n");
+        assert_eq!(run_script("s/a/b/g3", "aaaa\n", false), "aabb\n");
+        for bad in ["0p", "1,0p", "s/a/b/0", "s/a/b/1g2"] {
+            assert!(parse_script(&[bad.into()]).is_err(), "{bad}");
+        }
     }
 }

@@ -343,3 +343,13 @@ async fn record_repo_search_with_snippets() {
     )
     .await;
 }
+
+#[test]
+fn compact_requires_snippets_before_network_access() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_wits"))
+        .args(["-p", "abc", "-c"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--compact requires --with-snippets"));
+}

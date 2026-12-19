@@ -103,6 +103,23 @@ fn binary_blob() -> String {
     .to_string()
 }
 
+#[tokio::test]
+async fn immutable_open_rejects_a_different_commit_before_fetching_the_tree() {
+    let requested = "a".repeat(40);
+    let mut client = MockClient::new(String::new());
+    client.insert("/repos/acme/demo", 200, public_repo_json());
+    client.insert(
+        &format!("/repos/acme/demo/commits/{requested}"),
+        200,
+        serde_json::json!({"sha":"b".repeat(40),"commit":{"tree":{"sha":"other"}}}).to_string(),
+    );
+    let backend = MemoryBackend::new(client, MemoryBackendLimits::default());
+    let result = backend.open("acme/demo", Some(&requested)).await;
+    assert!(
+        matches!(result, Err(SnapshotError::Other(msg)) if msg.contains("for requested commit"))
+    );
+}
+
 fn primed_backend(limits: MemoryBackendLimits) -> MemoryBackend<MockClient> {
     let mut client = MockClient::new(String::new());
     client.insert("/repos/acme/demo", 200, public_repo_json());
@@ -345,4 +362,56 @@ async fn fixture_snapshot_list_read_without_network_tree_fetch() {
             .any(|e| e.name == "README.md")
     );
     assert_eq!(snap.read("README.md").await.unwrap().text, "fixture read\n");
+}
+
+#[tokio::test]
+async fn cached_and_new_reads_enforce_the_actual_decoded_size() {
+    let mut client = MockClient::new(String::new());
+    client.insert("/repos/acme/demo", 200, public_repo_json());
+    client.insert("/repos/acme/demo/commits/v1.0", 200, commit_json());
+    client.insert(
+        "/repos/acme/demo/git/trees/treesha?recursive=1",
+        200,
+        serde_json::json!({"tree":[
+            {"path":"cached","type":"blob","sha":"cached"},
+            {"path":"remote","type":"blob","sha":"remote"},
+            {"path":"wrong","type":"blob","sha":"a".repeat(40)}
+        ]})
+        .to_string(),
+    );
+    client.insert(
+        "/repos/acme/demo/git/blobs/remote",
+        200,
+        serde_json::json!({"size":1, "encoding":"utf-8","content":"large"}).to_string(),
+    );
+    client.insert(
+        &format!("/repos/acme/demo/git/blobs/{}", "a".repeat(40)),
+        200,
+        serde_json::json!({"sha":"b".repeat(40),"size":3,"encoding":"utf-8","content":"bad"})
+            .to_string(),
+    );
+    let limits = MemoryBackendLimits {
+        max_blob_bytes: 3,
+        ..Default::default()
+    };
+    let snap = MemoryBackend::new(client, limits)
+        .open("acme/demo", Some("v1.0"))
+        .await
+        .unwrap();
+    assert_eq!(snap.provenance().resolved_ref, snap.provenance().commit_sha);
+    snap.preload_blob("cached", b"large".to_vec()).unwrap();
+    assert_eq!(snap.blob_text_by_sha("cached", 5).await.unwrap(), "large");
+    for file in ["cached", "remote"] {
+        assert!(matches!(
+            snap.read(file).await,
+            Err(SnapshotError::OversizedBlob(_))
+        ));
+        assert!(matches!(
+            snap.blob_text_by_sha(file, 4).await,
+            Err(SnapshotError::OversizedBlob(_))
+        ));
+    }
+    assert!(
+        matches!(snap.read("wrong").await, Err(SnapshotError::Other(msg)) if msg.contains("different blob"))
+    );
 }

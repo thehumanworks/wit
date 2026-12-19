@@ -1,0 +1,108 @@
+//! Tree-sitter supplies zero-based, half-open coordinates. Wit exposes
+//! one-based inclusive source line spans for symbols and raw query captures.
+use vstd::prelude::*;
+
+verus! {
+
+pub fn span(first: usize, end: usize, column: usize) -> (out: Option<(usize,usize)>)
+    ensures
+        out.is_some() <==> first <= end && first < usize::MAX &&
+            (end < usize::MAX || column == 0),
+        match out {
+            None => true,
+            Some((lo,hi)) => {
+                &&& 1 <= lo <= hi
+                &&& lo == first + 1
+                &&& hi == if column == 0 && end > first { end as int } else { end + 1 }
+                &&& forall|row: int| #[trigger] crate::lines::contains(lo as int, hi + 1, row + 1)
+                    <==> (row == first || (first < row <= end && (row < end || column > 0)))
+            },
+        },
+{
+    if first > end || first == usize::MAX { return None; }
+    if column == 0 && end > first { Some((first + 1, end)) }
+    else if end == usize::MAX { None }
+    else { Some((first + 1, end + 1)) }
+}
+
+/// Return exactly those lines of an ordered symbol that have not already
+/// been printed for an enclosing or overlapping definition.
+pub fn uncovered(first: usize, last: usize, covered: usize) -> (next: Option<usize>)
+    ensures
+        next.is_some() <==> 0 < first <= last && covered < last,
+        match next {
+            None => true,
+            Some(start) => {
+                &&& first <= start <= last && covered < start
+                &&& forall|n: int| #[trigger] crate::lines::contains(start as int, last + 1, n)
+                        <==> (first <= n <= last && covered < n)
+            },
+        },
+{
+    if first == 0 || first > last || last <= covered { None }
+    else if first <= covered { Some(covered + 1) }
+    else { Some(first) }
+}
+
+pub fn keep(any_kind: bool, kind_matched: bool, name_matched: Option<bool>) -> (yes: bool)
+    ensures yes <==> (any_kind || kind_matched)
+        && (name_matched.is_none() || name_matched.unwrap()),
+{
+    match name_matched {
+        Some(false) => false,
+        _ => any_kind || kind_matched,
+    }
+}
+
+/// Equal spans are aliases, not parents. Adjacent half-open ranges are disjoint.
+pub fn encloses(parent_lo: usize, parent_hi: usize, lo: usize, hi: usize) -> (yes: bool)
+    ensures yes <==> parent_lo <= lo < hi <= parent_hi && (parent_lo < lo || hi < parent_hi),
+{
+    parent_lo <= lo && lo < hi && hi <= parent_hi && (parent_lo != lo || parent_hi != hi)
+}
+
+/// An admission cannot overflow. Count framing bytes (e.g. a line feed)
+/// in the same decision as the source, before mutating the output buffer.
+pub fn fits(used: usize, amount: usize, framing: usize, limit: usize) -> (ok: bool)
+    ensures ok <==> used + amount + framing <= limit,
+{
+    used <= limit && amount <= limit - used && framing <= limit - used - amount
+}
+
+pub open spec fn boundary(text: Seq<u8>, i: int) -> bool {
+    i == 0 || i == text.len() ||
+        (0 < i < text.len() && (text[i] < 128 || text[i] >= 192))
+}
+
+/// On UTF-8, a cut must be at EOF or just before a non-continuation byte.
+/// The prefix is maximal after reserving space for the ellipsis.
+pub fn prefix(text: &[u8], limit: usize, marker: usize) -> (out: Option<usize>)
+    ensures
+        out.is_some() <==> text.len() <= limit || marker <= limit,
+        match out {
+            None => true,
+            Some(end) => {
+                &&& end <= text.len() && boundary(text@, end as int)
+                &&& (end == text.len()) == (text.len() <= limit)
+                &&& end < text.len() ==> end + marker <= limit
+                &&& forall|i: int| end < i <= text.len() && i + marker <= limit
+                    ==> !#[trigger] boundary(text@, i)
+            }
+        },
+{
+    if text.len() <= limit { return Some(text.len()); }
+    if marker > limit { return None; }
+    let mut pos = limit - marker;
+    while pos > 0 && text[pos] >= 128 && text[pos] < 192
+        invariant
+            pos + marker <= limit < text.len(),
+            forall|i: int| pos < i <= text.len() && i + marker <= limit
+                ==> !#[trigger] boundary(text@, i),
+        decreases pos,
+    {
+        pos -= 1;
+    }
+    Some(pos)
+}
+
+} // verus!

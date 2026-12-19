@@ -12,14 +12,15 @@ use wit::{
     gitops::ops::{
         BlobWalkOptions, BranchMetadata, CacheAcquisitionMode, CacheBranchSelection, CachedRead,
         GrepOptions, GrepResult, IgnoreMatcher, collect_tree, grep_repo_with_options,
-        head_with_ignore, list_dir_with_ignore, list_remote_branches, open_github_ref, read_file,
-        read_file_with_ignore, revalidate_github_repo, tail_with_ignore, walk_text_blobs_filtered,
+        list_dir_with_ignore, list_remote_branches, open_github_ref, read_file,
+        read_file_with_ignore, revalidate_github_repo, walk_text_blobs_filtered,
     },
+    mcp::McpMode,
     search::{DEFAULT_GITHUB_REPO_LIMIT, MAX_GITHUB_REPOS},
     search_run, sed,
     snapshot::{
-        CliSnapshotBackend, grep_memory_snapshot, head_from_text, list_remote_branches_api,
-        read_memory_text, tail_from_text, walk_memory_text_blobs_filtered,
+        CliSnapshotBackend, grep_memory_snapshot, list_remote_branches_api, preview_text,
+        read_memory_text, walk_memory_text_blobs_filtered,
     },
 };
 use wit_snapshot::{DirEntry, EntryKind, MemoryBackend, RepoSnapshot, SnapshotProvenance};
@@ -627,14 +628,6 @@ enum McpTransport {
     Stdio,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-enum McpMode {
-    /// Recommended default: eight snapshot-first repository tools
-    Direct,
-    /// Experimental: one bounded native JavaScript code tool
-    Code,
-}
-
 fn parse_search_limit(value: &str) -> Result<usize, String> {
     let limit = value
         .parse::<usize>()
@@ -872,7 +865,7 @@ fn cat_truncation_note(
     total: usize,
 ) -> String {
     let start = shown_end + 1;
-    let next_end = (shown_end + (shown_end + 1 - first)).min(last);
+    let next_end = wit_contracts::lines::advance(shown_end, start - first, last);
     let ref_arg = reference.map(|r| format!(" --ref {r}")).unwrap_or_default();
     format!(
         "[wit cat: printed lines {first}-{shown_end} of {total}. Read more with `wit cat -n --lines {start}-{next_end} {repo} {path}{ref_arg}`, search with `wit rg -n PATTERN {repo} {path}{ref_arg}`, or pass --full for the whole file.]"
@@ -1252,16 +1245,12 @@ fn print_snapshot_tree<S: RepoSnapshot>(
     println!("{}", view.root);
 
     for entry in filtered {
-        let relative = if let Some(base) = path {
-            let base = base.trim_end_matches('/');
-            entry
-                .path
-                .strip_prefix(base)
-                .map(|rest| rest.trim_start_matches('/'))
-                .unwrap_or(entry.path.as_str())
-        } else {
-            entry.path.as_str()
+        let Some(start) =
+            wit_contracts::paths::relative(entry.path.as_bytes(), path.unwrap_or("").as_bytes())
+        else {
+            continue;
         };
+        let relative = &entry.path[start..];
         if relative.is_empty() {
             continue;
         }
@@ -1297,13 +1286,14 @@ impl SourceOutput {
         let mut lines = text.lines().enumerate().peekable();
         let mut covered = 0;
         for symbol in symbols {
-            if symbol.end_line <= covered {
+            let Some(start) =
+                wit_contracts::ast::uncovered(symbol.start_line, symbol.end_line, covered)
+            else {
                 continue;
-            }
-            let start = symbol.start_line.max(covered + 1);
+            };
             let header = format!("{path}:{start}-{}\n", symbol.end_line);
             let checkpoint = self.text.len();
-            if checkpoint + header.len() > LIMIT {
+            if !wit_contracts::ast::fits(checkpoint, header.len(), 0, LIMIT) {
                 self.omitted = Some(header);
                 return;
             }
@@ -1316,7 +1306,7 @@ impl SourceOutput {
                 if index + 1 < start {
                     continue;
                 }
-                if self.text.len() + line.len() + 1 > LIMIT {
+                if !wit_contracts::ast::fits(self.text.len(), line.len(), 1, LIMIT) {
                     self.text.truncate(checkpoint);
                     self.omitted = Some(header);
                     return;
@@ -1483,13 +1473,13 @@ async fn run_ast(
             return Ok(true);
         };
 
-        if parsed >= max_files {
+        if !wit_contracts::ast::fits(parsed, 1, 0, max_files) {
             truncated = true;
             return Ok(false);
         }
+        parsed += 1;
         let report = match &job {
             AstJob::Symbols(filter, source) => {
-                parsed += 1;
                 let symbols = ast::symbols(file_language, text, filter)?;
                 if *source {
                     excerpts.push(file_path, text, &symbols);
@@ -1504,7 +1494,6 @@ async fn run_ast(
                 }
             }
             AstJob::Query { query, .. } => {
-                parsed += 1;
                 let captures = ast::run_query(file_language, text, query)?;
                 AstFileReport {
                     path: file_path.to_string(),
@@ -1772,6 +1761,10 @@ async fn async_main() -> anyhow::Result<()> {
             backend,
         } => {
             let (repo, path) = resolve_repo_and_optional_path(repo, args, &argv)?;
+            let path = path
+                .as_deref()
+                .map(wit_snapshot::normalize_repo_path)
+                .filter(|p| !p.is_empty() && p != ".");
             if let Some(path) = path.as_deref() {
                 remember_retry_command(&argv, &repo, path);
             }
@@ -1835,6 +1828,10 @@ async fn async_main() -> anyhow::Result<()> {
             backend,
         } => {
             let (repo, path) = resolve_repo_and_optional_path(repo, args, &argv)?;
+            let path = path
+                .as_deref()
+                .map(wit_snapshot::normalize_repo_path)
+                .filter(|p| !p.is_empty() && p != ".");
             if let Some(path) = path.as_deref() {
                 remember_retry_command(&argv, &repo, path);
             }
@@ -1920,29 +1917,18 @@ async fn async_main() -> anyhow::Result<()> {
                 }
             };
 
-            let total_lines = content.lines().count();
-            let (first, last) = match lines {
-                Some((start, end)) => (start, end.min(total_lines)),
-                None => (1, total_lines),
-            };
-            if first > total_lines.max(1) {
-                anyhow::bail!(
-                    "{path} has {total_lines} lines; --lines starts at {first}. Read the end with `wit tail -n 40 {repo} {path}`"
-                );
-            }
-            let selected = (last + 1).saturating_sub(first);
-            let shown = if limit == 0 {
-                selected
-            } else {
-                selected.min(limit)
-            };
-            format.print(first, content.lines().skip(first - 1).take(shown));
-            if shown < selected {
+            let offsets = wit_contracts::lines::offsets(content.as_bytes());
+            let total_lines = offsets.len() - 1;
+            let (first, requested_last) = lines.unwrap_or((1, usize::MAX));
+            let (start, stop, last) = wit_contracts::lines::excerpt(total_lines, first, requested_last, limit)
+                .ok_or_else(|| anyhow::anyhow!("{path} has {total_lines} lines; --lines starts at {first}. Read the end with `wit tail -n 40 {repo} {path}`"))?;
+            format.print(first, &content[offsets[start]..offsets[stop]], false);
+            if stop < last {
                 let note = cat_truncation_note(
                     &repo,
                     &path,
                     branch.as_deref(),
-                    (first, first + shown - 1),
+                    (first, stop),
                     last,
                     total_lines,
                 );
@@ -2179,22 +2165,18 @@ async fn async_main() -> anyhow::Result<()> {
         } => {
             let (repo, path) = resolve_repo_and_required_path(repo, args)?;
             remember_retry_command(&argv, &repo, &path);
-            let output = match CliSnapshotBackend::from_env_or_flag(backend.as_deref())
-                .map_err(anyhow::Error::msg)?
-            {
+            let content = match CliSnapshotBackend::from_env_or_flag(backend.as_deref())? {
                 CliSnapshotBackend::Disk => {
                     let repository =
                         open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
                             .await?;
-                    head_with_ignore(&repository, &path, lines, number, &ignore_patterns)?
+                    read_file_with_ignore(&repository, &path, &ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
-                    let content =
-                        memory_file(&repo, branch.as_deref(), &path, &ignore_patterns).await?;
-                    head_from_text(&content, lines, number)
+                    memory_file(&repo, branch.as_deref(), &path, &ignore_patterns).await?
                 }
             };
-            println!("{}", output);
+            print!("{}", preview_text(&content, lines, false, None, number));
         }
         Commands::Sed {
             quiet,
@@ -2259,29 +2241,18 @@ async fn async_main() -> anyhow::Result<()> {
         } => {
             let (repo, path) = resolve_repo_and_required_path(repo, args)?;
             remember_retry_command(&argv, &repo, &path);
-            let output = match CliSnapshotBackend::from_env_or_flag(backend.as_deref())
-                .map_err(anyhow::Error::msg)?
-            {
+            let content = match CliSnapshotBackend::from_env_or_flag(backend.as_deref())? {
                 CliSnapshotBackend::Disk => {
                     let repository =
                         open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
                             .await?;
-                    tail_with_ignore(
-                        &repository,
-                        &path,
-                        lines,
-                        from_line,
-                        number,
-                        &ignore_patterns,
-                    )?
+                    read_file_with_ignore(&repository, &path, &ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
-                    let content =
-                        memory_file(&repo, branch.as_deref(), &path, &ignore_patterns).await?;
-                    tail_from_text(&content, lines, from_line, number)
+                    memory_file(&repo, branch.as_deref(), &path, &ignore_patterns).await?
                 }
             };
-            println!("{}", output);
+            print!("{}", preview_text(&content, lines, true, from_line, number));
         }
         Commands::CacheRevalidate { repo, branch } => {
             revalidate_github_repo(&repo, cache_branch_selection(branch))?;
@@ -2289,13 +2260,14 @@ async fn async_main() -> anyhow::Result<()> {
         Commands::Ast { command } => run_ast(command, &ignore_patterns, &argv).await?,
         Commands::Skill { command } => match command {
             SkillCommands::Load => {
-                print!("{SKILL_MD}");
-                if !SKILL_MD.ends_with('\n') {
-                    println!();
-                }
+                use std::io::Write;
+                std::io::stdout()
+                    .write_all(&wit_contracts::skill::load(SKILL_MD.as_bytes().to_vec()))?;
             }
             SkillCommands::Install { path } => {
-                let skill_dir = path.join("wit-skill");
+                let (directory, name, contents) =
+                    wit_contracts::skill::install(SKILL_MD.as_bytes().to_vec());
+                let skill_dir = path.join(directory);
                 fs::create_dir_all(&skill_dir).map_err(|e| {
                     anyhow::anyhow!(
                         "failed to create skill directory '{}': {}",
@@ -2303,20 +2275,18 @@ async fn async_main() -> anyhow::Result<()> {
                         e
                     )
                 })?;
-                let skill_path = skill_dir.join("SKILL.md");
-                fs::write(&skill_path, SKILL_MD).map_err(|e| {
+                let skill_path = skill_dir.join(name);
+                fs::write(&skill_path, contents).map_err(|e| {
                     anyhow::anyhow!("failed to write '{}': {}", skill_path.display(), e)
                 })?;
                 eprintln!("Installed wit skill to {}", skill_path.display());
                 println!("{}", skill_path.display());
             }
         },
-        Commands::Mcp { transport, mode } => match (transport, mode) {
-            (McpTransport::Stdio, McpMode::Direct) => wit::mcp::serve_stdio().await?,
-            (McpTransport::Stdio, McpMode::Code) => {
-                wit::codemode::serve_stdio_with_worker(std::env::current_exe()?).await?
-            }
-        },
+        Commands::Mcp {
+            transport: McpTransport::Stdio,
+            mode,
+        } => wit::mcp::serve_mode(mode).await?,
     }
 
     Ok(())

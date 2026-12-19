@@ -165,7 +165,8 @@ fn checked_commit<'a>(
         || !body["errors"].is_null()
         || !is_full_sha(sha)
         || !commit["tree"]["oid"].as_str().is_some_and(is_full_sha)
-        || (is_full_sha(reference) && !reference.eq_ignore_ascii_case(sha))
+        || (is_full_sha(reference)
+            && !wit_contracts::refs::same_commit(reference.as_bytes(), sha.as_bytes()))
     {
         return Ok(None);
     }

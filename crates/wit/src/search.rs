@@ -6,10 +6,9 @@ use crate::{ensure_rustls_provider, operation_context::OperationContext};
 
 const DEFAULT_SORT: &str = "stars";
 const DEFAULT_ORDER: &str = "desc";
-const DEFAULT_PER_PAGE: u8 = 100;
 
 /// GitHub repository search returns at most 1000 items; cap what we keep after paging.
-pub const MAX_GITHUB_REPOS: usize = 1000;
+pub use wit_contracts::search::MAX_REPOS as MAX_GITHUB_REPOS;
 pub const DEFAULT_GITHUB_REPO_LIMIT: usize = 10;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -70,15 +69,15 @@ impl GitHubSearchClient {
         client: &ReqwestGitHubClient,
         context: &OperationContext,
         query: &str,
-        limit: usize,
+        plan: wit_contracts::search::Plan,
     ) -> anyhow::Result<RepositorySearchResults> {
         let mut result = RepositorySearchResults {
             total_count: 0,
             incomplete_results: false,
             repositories: Vec::new(),
         };
-        let per_page = limit.min(100);
-        for page in 1..=limit.div_ceil(per_page) {
+        let per_page = plan.per_page;
+        for number in 1..=plan.pages {
             // Construct each page beneath the configured API prefix; never follow untrusted Link URLs.
             let mut url = reqwest::Url::parse("https://placeholder.invalid/search/repositories")?;
             url.query_pairs_mut()
@@ -86,7 +85,7 @@ impl GitHubSearchClient {
                 .append_pair("sort", DEFAULT_SORT)
                 .append_pair("order", DEFAULT_ORDER)
                 .append_pair("per_page", &per_page.to_string())
-                .append_pair("page", &page.to_string());
+                .append_pair("page", &number.to_string());
             let path = format!("/search/repositories?{}", url.query().unwrap_or_default());
             let (status, body) = context
                 .wait(client.get_json(&path))
@@ -105,17 +104,29 @@ impl GitHubSearchClient {
             }
             let page: Page = serde_json::from_str(&body)
                 .map_err(|_| anyhow::anyhow!("invalid GitHub search response"))?;
-            result.total_count = page.total_count;
-            result.incomplete_results |= page.incomplete_results;
-            let count = page.items.len();
-            result
-                .repositories
-                .extend(page.items.into_iter().map(RepositorySummary::from));
-            if count < per_page || result.repositories.len() as u64 >= result.total_count {
+            if number == 1 {
+                result.total_count = page.total_count;
+            }
+            let step = wit_contracts::search::page(
+                plan.limit,
+                result.repositories.len(),
+                page.items.len(),
+                result.total_count,
+                number < plan.pages && page.items.len() >= usize::from(per_page),
+                result.incomplete_results,
+                page.incomplete_results,
+            );
+            result.incomplete_results = step.incomplete;
+            result.repositories.extend(
+                page.items
+                    .into_iter()
+                    .take(step.take)
+                    .map(RepositorySummary::from),
+            );
+            if !step.more {
                 break;
             }
         }
-        result.repositories.truncate(limit);
         Ok(result)
     }
 
@@ -136,15 +147,13 @@ impl GitHubSearchClient {
     ) -> anyhow::Result<RepositorySearchResults> {
         let query = query.trim();
         ensure!(!query.is_empty(), "github search query cannot be empty");
-        ensure!(limit > 0, "github search limit must be greater than zero");
-
-        let limit = limit.min(MAX_GITHUB_REPOS);
-        let per_page = limit.min(usize::from(DEFAULT_PER_PAGE)) as u8;
+        let plan = wit_contracts::search::plan(limit)
+            .context("github search limit must be greater than zero")?;
         if let Some(http) = &self.http {
             let client = http
                 .as_ref()
                 .map_err(|message| anyhow::anyhow!(message.clone()))?;
-            return self.search_http(client, context, query, limit).await;
+            return self.search_http(client, context, query, plan).await;
         }
         let octocrab = self.octocrab.as_ref().expect("injected search client");
 
@@ -153,7 +162,7 @@ impl GitHubSearchClient {
             .repositories(query)
             .sort(DEFAULT_SORT)
             .order(DEFAULT_ORDER)
-            .per_page(per_page)
+            .per_page(plan.per_page)
             .send();
         let mut page = context
             .wait(request)
@@ -161,32 +170,49 @@ impl GitHubSearchClient {
             .map_err(anyhow::Error::msg)?
             .with_context(|| format!("failed to search GitHub repositories for `{query}`"))?;
 
-        let total_count = page.total_count.unwrap_or(page.items.len() as u64);
-        let incomplete_results = page.incomplete_results.unwrap_or(false);
-        let mut repositories: Vec<RepositorySummary> = page
-            .take_items()
-            .into_iter()
-            .map(RepositorySummary::from)
-            .collect();
-        let mut next_page = page.next.clone();
-
-        while repositories.len() < limit {
-            let Some(mut page) = context
+        let promised = page.total_count;
+        let mut incomplete_results = false;
+        let mut repositories = Vec::new();
+        for number in 1..=plan.pages {
+            let next_page = page.next.clone();
+            let total = promised.or(page.total_count).unwrap_or_else(|| {
+                if next_page.is_some() {
+                    u64::MAX
+                } else {
+                    (repositories.len() + page.items.len()) as u64
+                }
+            });
+            let step = wit_contracts::search::page(
+                plan.limit,
+                repositories.len(),
+                page.items.len(),
+                total,
+                number < plan.pages && next_page.is_some(),
+                incomplete_results,
+                page.incomplete_results.unwrap_or(false),
+            );
+            incomplete_results = step.incomplete;
+            repositories.extend(
+                page.take_items()
+                    .into_iter()
+                    .take(step.take)
+                    .map(RepositorySummary::from),
+            );
+            if !step.more {
+                break;
+            }
+            let Some(next) = context
                 .wait(octocrab.get_page::<Repository>(&next_page))
                 .await
                 .map_err(anyhow::Error::msg)?
                 .context("failed to fetch additional GitHub repository search pages")?
             else {
+                incomplete_results = true;
                 break;
             };
-
-            next_page = page.next.clone();
-            repositories.extend(page.take_items().into_iter().map(RepositorySummary::from));
+            page = next;
         }
-
-        if repositories.len() > limit {
-            repositories.truncate(limit);
-        }
+        let total_count = promised.unwrap_or(repositories.len() as u64);
 
         Ok(RepositorySearchResults {
             total_count,
@@ -233,26 +259,14 @@ pub fn build_repository_query(
     language: Option<&str>,
     query: Option<&str>,
 ) -> anyhow::Result<String> {
-    let mut parts = Vec::new();
-
-    if let Some(pattern) = pattern.map(str::trim).filter(|value| !value.is_empty()) {
-        parts.push(format!("{} in:name", normalize_search_term(pattern)));
-    }
-
-    if let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) {
-        parts.push(format!("language:{}", normalize_search_term(language)));
-    }
-
-    if let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) {
-        parts.push(query.to_string());
-    }
-
-    ensure!(
-        !parts.is_empty(),
-        "repository search requires at least one search filter (--pattern, --lang, or --query)"
-    );
-
-    Ok(parts.join(" "))
+    wit_contracts::search::query(
+        &normalize_search_term(pattern.unwrap_or_default()),
+        &normalize_search_term(language.unwrap_or_default()),
+        query.unwrap_or_default().trim(),
+    )
+    .context(
+        "repository search requires at least one search filter (--pattern, --lang, or --query)",
+    )
 }
 
 fn normalize_search_term(value: &str) -> String {
@@ -352,6 +366,30 @@ mod tests {
             client.search("rust", 101).await.unwrap().repositories.len(),
             101
         );
+    }
+
+    #[tokio::test]
+    async fn empty_page_with_a_next_link_stops_and_reports_incomplete() {
+        let mock = MockServer::start().await;
+        Mock::given(path("/search/repositories"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .append_header(
+                        "Link",
+                        format!("<{}/search/repositories?page=2>; rel=\"next\"", mock.uri()),
+                    )
+                    .set_body_json(json!({"total_count": 50, "items": []})),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let result = search_client(&mock.uri())
+            .search("rust", 500)
+            .await
+            .unwrap();
+        assert!(result.incomplete_results);
+        assert_eq!(result.total_count, 50);
+        assert!(result.repositories.is_empty());
     }
 
     fn search_client(uri: &str) -> GitHubSearchClient {
@@ -564,7 +602,7 @@ mod tests {
 
         let second_page = json!({
             "total_count": 2,
-            "incomplete_results": false,
+            "incomplete_results": true,
             "items": [repo_json(2, "ratatui-website", "ratatui/website", "Docs site", "Rust", 2_000)],
         });
         Mock::given(method("GET"))
@@ -587,7 +625,7 @@ mod tests {
             results,
             RepositorySearchResults {
                 total_count: 2,
-                incomplete_results: false,
+                incomplete_results: true,
                 repositories: vec![
                     RepositorySummary {
                         name: "ratatui".to_string(),

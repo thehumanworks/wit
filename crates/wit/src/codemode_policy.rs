@@ -96,7 +96,7 @@ impl CodeModePolicy {
     }
 
     pub fn check_source(&self, source: &str) -> Result<(), PolicyError> {
-        if source.len() > self.source_bytes {
+        if !wit_contracts::mcp::allowed(source.len(), 0, self.source_bytes) {
             return Err(PolicyError::limit(
                 "source_bytes_limit",
                 "JavaScript source exceeds the byte budget",
@@ -254,7 +254,7 @@ fn charge_count(
 ) -> Result<(), PolicyError> {
     counter
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-            current.checked_add(1).filter(|next| *next <= maximum)
+            wit_contracts::mcp::charge(current, maximum)
         })
         .map(|_| ())
         .map_err(|_| PolicyError::limit(code, message))

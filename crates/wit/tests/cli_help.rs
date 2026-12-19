@@ -352,3 +352,45 @@ fn readme_restates_cloud_cache_claims() {
     ));
     assert!(README.contains("local cache, then the shared cloud pack cache, then a GitHub clone"));
 }
+
+/// Contract coverage follows real clap leaf commands and the shared MCP
+/// registry, including every host method available inside Code Mode.
+#[test]
+fn every_exposed_command_has_verified_contracts() {
+    let paths = command_paths();
+    let mut commands: BTreeSet<_> = paths
+        .iter()
+        .filter(|path| {
+            !paths
+                .iter()
+                .any(|child| child.len() > path.len() && child.starts_with(path))
+        })
+        .map(|path| format!("wit {}", path.join(" ")))
+        .collect();
+    commands.extend(["wit-mcp", "wits", "code"].map(String::from));
+    commands.extend(
+        wit::operation_registry::OPERATIONS
+            .iter()
+            .map(|op| op.name.to_string()),
+    );
+    let mut documented = BTreeSet::new();
+    for row in include_str!("../../wit-contracts/README.md")
+        .lines()
+        .filter(|line| line.starts_with("| `"))
+    {
+        let mut cells = row.split('|').skip(1);
+        let command = cells.next().unwrap().trim().trim_matches('`');
+        assert!(
+            documented.insert(command.to_string()),
+            "duplicate contract row for {command}"
+        );
+        assert!(
+            cells.next().unwrap().contains("::"),
+            "missing verified function for {command}"
+        );
+    }
+    assert_eq!(
+        commands, documented,
+        "update the Verus command contracts and coverage table"
+    );
+}

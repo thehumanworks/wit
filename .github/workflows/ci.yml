@@ -53,6 +53,17 @@ jobs:
       - name: wit-cache worker guard and tests
         run: bash scripts/check_cache_worker.sh
 
+  verus:
+    name: Verus command contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Prove command semantics and reject incorrect implementations
+        run: bash scripts/check_verus.sh
+
   formal:
     name: Lean proofs (formal/)
     runs-on: ubuntu-latest

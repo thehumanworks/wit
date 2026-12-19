@@ -55,7 +55,7 @@ pub fn print_search_results(
                 let line_num_width = max_line_num.to_string().len().max(3);
 
                 for line in &file.lines {
-                    if compact && (line.is_jump || !line.has_match) {
+                    if !wit_contracts::search::show_line(compact, line.is_jump, line.has_match) {
                         continue;
                     }
 

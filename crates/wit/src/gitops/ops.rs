@@ -5,7 +5,7 @@ use fs2::FileExt;
 use gix::{Repository, bstr::ByteSlice};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch};
 use ptree::{TreeBuilder, print_tree};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -222,7 +222,7 @@ impl CacheMetadata {
         if self.owner_repo.is_empty()
             || self.branch.is_empty()
             || self.remote_url.is_empty()
-            || self.current_sha.is_empty()
+            || !is_full_commit_sha(&self.current_sha)
         {
             anyhow::bail!("cache metadata is missing required identity fields");
         }
@@ -441,15 +441,26 @@ fn list_remote_branches_from_remote(
 
     let graph = BranchGraphTempDir::create()?;
     fetch_branch_graph(remote_url, graph.path())?;
-    let default_sha = default_branch.current_sha.as_str();
+    let default_sha = branch_heads[&default_branch.name].clone();
     let mut branches = Vec::with_capacity(branch_heads.len());
 
     for (name, tip_sha) in branch_heads {
         let tip = commit_metadata(graph.path(), &tip_sha)?;
-        let (behind, ahead) = branch_ahead_behind(graph.path(), default_sha, &tip_sha)?;
-        let merged = branch_is_merged(graph.path(), &tip_sha, default_sha)?;
-        let (created_time, created_source) =
-            branch_created_time(graph.path(), default_sha, &tip_sha, &tip)?;
+        let (behind, ahead) = branch_ahead_behind(graph.path(), &default_sha, &tip_sha)?;
+        let comparison = wit_contracts::refs::compare(
+            name == default_branch.name,
+            tip_sha == default_sha,
+            Some((ahead, behind)),
+        )
+        .context("inconsistent git branch comparison")?;
+        let (created_time, created_source) = if comparison.use_first_unique {
+            (
+                first_unique_time(graph.path(), &default_sha, &tip_sha)?,
+                BranchCreatedSource::FirstUniqueCommit,
+            )
+        } else {
+            (tip.time.clone(), BranchCreatedSource::TipCommitFallback)
+        };
 
         branches.push(BranchMetadata {
             is_default: name == default_branch.name,
@@ -457,9 +468,9 @@ fn list_remote_branches_from_remote(
             tip_sha: tip.sha,
             tip_author: tip.author,
             tip_time: tip.time,
-            ahead,
-            behind,
-            merged,
+            ahead: comparison.ahead,
+            behind: comparison.behind,
+            merged: comparison.merged,
             created_time,
             created_source,
         });
@@ -628,41 +639,22 @@ fn branch_ahead_behind(
     Ok((behind, ahead))
 }
 
-fn branch_is_merged(
-    graph_path: &Path,
-    branch_sha: &str,
-    default_sha: &str,
-) -> anyhow::Result<bool> {
-    let status = git_status(
-        ["merge-base", "--is-ancestor", branch_sha, default_sha],
-        Some(graph_path),
-        "compute branch merged status",
-    )?;
-    match status {
-        0 => Ok(true),
-        1 => Ok(false),
-        code => anyhow::bail!("git merge-base failed with status {code}"),
-    }
-}
-
-fn branch_created_time(
+fn first_unique_time(
     graph_path: &Path,
     default_sha: &str,
     branch_sha: &str,
-    tip: &CommitMetadata,
-) -> anyhow::Result<(String, BranchCreatedSource)> {
+) -> anyhow::Result<String> {
     let range = format!("{default_sha}..{branch_sha}");
     let output = git_stdout(
         ["rev-list", "--reverse", &range],
         Some(graph_path),
         "find first unique branch commit",
     )?;
-    if let Some(first_unique_sha) = output.lines().find(|line| !line.trim().is_empty()) {
-        let first_unique = commit_metadata(graph_path, first_unique_sha)?;
-        return Ok((first_unique.time, BranchCreatedSource::FirstUniqueCommit));
-    }
-
-    Ok((tip.time.clone(), BranchCreatedSource::TipCommitFallback))
+    let first = output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .context("branch ahead of the default has no unique commit")?;
+    Ok(commit_metadata(graph_path, first)?.time)
 }
 
 fn git_stdout<I, S>(args: I, workdir: Option<&Path>, action: &str) -> anyhow::Result<String>
@@ -682,15 +674,6 @@ where
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-fn git_status<I, S>(args: I, workdir: Option<&Path>, action: &str) -> anyhow::Result<i32>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let output = git_output(args, workdir, action)?;
-    Ok(output.status.code().unwrap_or(-1))
 }
 
 fn git_output<I, S>(
@@ -1000,8 +983,33 @@ fn parse_default_branch_ls_remote(output: &str) -> anyhow::Result<ResolvedBranch
     Ok(ResolvedBranch { name, current_sha })
 }
 
-fn cache_metadata_is_usable(metadata_path: &Path, resolved: &ResolvedCacheTarget) -> bool {
-    read_cache_metadata(metadata_path).is_ok_and(|metadata| metadata.matches_identity(resolved))
+/// The metadata and the object database are one publication. A readable
+/// HEAD alone is insufficient if an interrupted fill left another commit.
+fn reusable_branch(
+    mode: CacheAcquisitionMode,
+    resolved: &ResolvedCacheTarget,
+    metadata: &CacheMetadata,
+    path: &Path,
+) -> Option<Repository> {
+    let repo = gix::open(path).ok()?;
+    let head = repo.head_commit().ok()?.id.to_string();
+    wit_contracts::refs::reuse(
+        mode.is_force_invalidate(),
+        metadata.matches_identity(resolved),
+        metadata.current_sha.as_bytes(),
+        head.as_bytes(),
+    )
+    .then_some(repo)
+}
+
+fn verify_fetched_head(repo: &Repository, expected: &str) -> anyhow::Result<()> {
+    let actual = repo.head_commit()?.id.to_string();
+    if !wit_contracts::refs::same_commit(expected.as_bytes(), actual.as_bytes()) {
+        anyhow::bail!(
+            "branch changed while fetching: expected {expected}, got {actual}. Retry the read"
+        );
+    }
+    Ok(())
 }
 
 fn read_cache_metadata(metadata_path: &Path) -> anyhow::Result<CacheMetadata> {
@@ -1478,25 +1486,59 @@ pub(crate) fn search_with_matcher(
     if remaining == 0 || data.contains(&0) {
         return Ok(Vec::new());
     }
-    let mut file_match_list: Vec<GrepMatch> = Vec::new();
-    let mut searcher_builder = SearcherBuilder::new();
-    searcher_builder.line_number(true);
-    searcher_builder.invert_match(opts.invert_match);
-    if opts.before_context > 0 || opts.after_context > 0 {
-        searcher_builder.before_context(opts.before_context);
-        searcher_builder.after_context(opts.after_context);
+    let mut hits = Vec::new();
+    SearcherBuilder::new()
+        .line_number(true)
+        .invert_match(opts.invert_match)
+        .build()
+        .search_slice(
+            matcher,
+            data,
+            MatchCollector {
+                hits: &mut hits,
+                limit: remaining,
+            },
+        )?;
+    if hits.is_empty() {
+        return Ok(Vec::new());
     }
-    searcher_builder.build().search_slice(
-        matcher,
-        data,
-        MatchCollector {
-            path,
-            matches: &mut file_match_list,
-            max_count: remaining,
-            total_count: 0,
-        },
-    )?;
-    Ok(file_match_list)
+    // A stopped Sink never gets trailing context callbacks. Plan context
+    // against the entire source, independently of the regex match limit.
+    let offsets = wit_contracts::lines::offsets(data);
+    let windows = wit_contracts::rg::windows(
+        &hits,
+        offsets.len() - 1,
+        remaining,
+        opts.before_context,
+        opts.after_context,
+    )
+    .context("search engine returned invalid line numbers")?;
+    let mut results = Vec::new();
+    let mut hits = hits.into_iter().peekable();
+    for (lo, hi) in windows {
+        if !results.is_empty() && (opts.before_context > 0 || opts.after_context > 0) {
+            results.push(GrepMatch {
+                path: path.to_owned(),
+                line_number: 0,
+                content: "--".into(),
+                is_context: true,
+            });
+        }
+        for i in lo..hi {
+            let bytes = &data[offsets[i]..offsets[i + 1]];
+            let content = bytes
+                .strip_suffix(b"\r\n")
+                .or_else(|| bytes.strip_suffix(b"\n"))
+                .unwrap_or(bytes);
+            results.push(GrepMatch {
+                path: path.to_owned(),
+                line_number: i as u64 + 1,
+                content: String::from_utf8_lossy(content).into_owned(),
+                is_context: hits.next_if_eq(&i).is_none(),
+            });
+        }
+    }
+    Ok(results)
 }
 
 pub async fn cache_github_repo(
@@ -1550,7 +1592,7 @@ const PINNED_CACHE_DIR: &str = "commits";
 const PINNED_HEAD_REF: &str = "refs/heads/wit-pinned";
 
 fn is_full_commit_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    wit_contracts::refs::full_sha(value.as_bytes())
 }
 
 /// Disk-cache acquisition for a branch, tag, or full commit SHA.
@@ -1694,16 +1736,24 @@ fn resolve_ref_target(
             peeled_sha = Some(sha.to_string());
         }
     }
-    if explicit_tag.is_none() && branch_sha.is_some() {
-        return Ok(RefTarget::Branch(CacheBranchSelection::named(name)));
-    }
-    // An annotated tag points at a tag object; the peeled entry is the commit it names.
-    if let Some(commit_sha) = peeled_sha.or(tag_sha) {
-        return Ok(RefTarget::Pinned {
-            commit_sha,
-            fetch_ref: tag_ref.clone(),
-            display_ref: tag_ref,
-        });
+    use wit_contracts::refs::Choice;
+    // An annotated tag's peeled entry is the commit, not the tag object.
+    let commit = peeled_sha.or(tag_sha);
+    match wit_contracts::refs::choose(
+        false,
+        explicit_tag.is_some(),
+        branch_sha.is_some(),
+        commit.is_some(),
+    ) {
+        Choice::Branch => return Ok(RefTarget::Branch(CacheBranchSelection::named(name))),
+        Choice::Tag => {
+            return Ok(RefTarget::Pinned {
+                commit_sha: commit.context("tag omitted commit")?,
+                fetch_ref: tag_ref.clone(),
+                display_ref: tag_ref,
+            });
+        }
+        Choice::Missing => {}
     }
     anyhow::bail!(
         "ref '{requested}' was not found as a branch or tag of {owner_repo}; pass a branch, a tag, or a full 40-character commit SHA (run `wit branches {owner_repo}` to list branches)"
@@ -1793,7 +1843,7 @@ fn pinned_commit_repo(
     )?
     .trim()
     .to_string();
-    if !fetched.eq_ignore_ascii_case(commit_sha) {
+    if !wit_contracts::refs::same_commit(fetched.as_bytes(), commit_sha.as_bytes()) {
         anyhow::bail!(
             "{owner_repo}: '{fetch_ref}' fetched commit {fetched}, expected {commit_sha}"
         );
@@ -1832,8 +1882,8 @@ fn open_verified_pinned(repo_path: &Path, commit_sha: &str) -> Option<Repository
         return None;
     }
     let repository = gix::open(repo_path).ok()?;
-    let head = repository.head_id().ok()?.to_string();
-    head.eq_ignore_ascii_case(commit_sha).then_some(repository)
+    let head = repository.head_commit().ok()?.id.to_string();
+    wit_contracts::refs::same_commit(head.as_bytes(), commit_sha.as_bytes()).then_some(repository)
 }
 
 fn run_checked_git(args: &[&str], workdir: Option<&Path>, action: &str) -> anyhow::Result<()> {
@@ -1928,17 +1978,30 @@ fn cache_github_repo_target_with_context(
     context.check().map_err(anyhow::Error::msg)?;
     let cache_path = resolved.target.repo_path(cache_dir);
     let metadata_path = resolved.target.metadata_path(cache_dir);
-    if cache_path.exists()
-        && !mode.is_force_invalidate()
-        && let Ok(repo) = gix::open(&cache_path)
-        && cache_has_head_commit(&repo)
-        && cache_metadata_is_usable(&metadata_path, resolved)
+    let repaired;
+    let resolved = if !mode.is_force_invalidate()
+        && let Ok(metadata) = read_cache_metadata(&metadata_path)
     {
-        if mode == CacheAcquisitionMode::ServeStaleAndRevalidate {
+        if let Some(repo) = reusable_branch(mode, resolved, &metadata, &cache_path) {
             spawn_operation_cache_revalidation(context, resolved, cache_dir);
+            return Ok(repo);
         }
-        return Ok(repo);
-    }
+        // The target may have been read from the same invalid metadata.
+        repaired = ResolvedCacheTarget {
+            branch: ResolvedBranch {
+                name: resolved.branch.name.clone(),
+                current_sha: resolve_branch_sha_with_context(
+                    context,
+                    &resolved.remote_url,
+                    &resolved.branch.name,
+                )?,
+            },
+            ..resolved.clone()
+        };
+        &repaired
+    } else {
+        resolved
+    };
 
     // Invalidate the publication marker before replacing repository bytes. Readers also take the
     // mutation lock, so they can observe either the old complete cache or the new repo+metadata,
@@ -2060,6 +2123,7 @@ fn refresh_repo_with_context(
             FillSource::Github
         };
         context.check().map_err(anyhow::Error::msg)?;
+        verify_fetched_head(&gix::open(&staging_path)?, expected_sha)?;
         remove_cache_dir(cache_path)?;
         std::fs::rename(&staging_path, cache_path).with_context(|| {
             format!(
@@ -2144,23 +2208,25 @@ fn cache_github_repo_target(
     let cache_path = target.repo_path(cache_dir);
     let metadata_path = target.metadata_path(cache_dir);
 
-    if cache_path.exists() && !mode.is_force_invalidate() {
-        match gix::open(&cache_path) {
-            Ok(repo)
-                if cache_has_head_commit(&repo)
-                    && cache_metadata_is_usable(&metadata_path, resolved) =>
-            {
-                if mode == CacheAcquisitionMode::ServeStaleAndRevalidate {
-                    let _ = spawn_cache_revalidation(resolved, cache_dir);
-                }
-                return Ok(repo);
-            }
-            Ok(_) | Err(_) => {
-                // A prior failed fetch can leave a cache directory with an unborn HEAD.
-                // Missing or corrupt metadata likewise makes the cache unsafe to trust.
-            }
+    let repaired;
+    let resolved = if !mode.is_force_invalidate()
+        && let Ok(metadata) = read_cache_metadata(&metadata_path)
+    {
+        if let Some(repo) = reusable_branch(mode, resolved, &metadata, &cache_path) {
+            let _ = spawn_cache_revalidation(resolved, cache_dir);
+            return Ok(repo);
         }
-    }
+        repaired = ResolvedCacheTarget {
+            branch: ResolvedBranch {
+                name: resolved.branch.name.clone(),
+                current_sha: resolve_branch_sha(&resolved.remote_url, &resolved.branch.name)?,
+            },
+            ..resolved.clone()
+        };
+        &repaired
+    } else {
+        resolved
+    };
 
     remove_cache_metadata(&metadata_path)?;
     let (repo, source) = recache_repo(
@@ -2470,10 +2536,13 @@ fn recache_repo(
                 cache_path.display()
             )
         })?;
+        verify_fetched_head(&repo, expected_sha)?;
         return Ok((repo, FillSource::Cloud));
     }
 
-    clone_from_github(repo_url, branch, cache_path).map(|repo| (repo, FillSource::Github))
+    let repo = clone_from_github(repo_url, branch, cache_path)?;
+    verify_fetched_head(&repo, expected_sha)?;
+    Ok((repo, FillSource::Github))
 }
 
 fn clone_from_github(
@@ -2623,56 +2692,22 @@ fn should_fallback_to_git_cli(err: &anyhow::Error) -> bool {
     })
 }
 
-fn cache_has_head_commit(repo: &Repository) -> bool {
-    repo.head_commit().is_ok()
-}
-
 struct MatchCollector<'a> {
-    path: &'a str,
-    matches: &'a mut Vec<GrepMatch>,
-    max_count: usize,
-    total_count: usize,
+    hits: &'a mut Vec<usize>,
+    limit: usize,
 }
 
 impl Sink for MatchCollector<'_> {
     type Error = std::io::Error;
 
     fn matched(&mut self, _: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
-        if self.total_count >= self.max_count {
-            return Ok(false);
-        }
-
-        self.matches.push(GrepMatch {
-            path: self.path.to_string(),
-            line_number: mat.line_number().unwrap_or(0),
-            content: String::from_utf8_lossy(mat.bytes()).trim_end().to_string(),
-            is_context: false,
-        });
-        self.total_count += 1;
-
-        // Return false to stop once we've hit max count.
-        Ok(self.total_count < self.max_count)
-    }
-
-    fn context(&mut self, _: &Searcher, ctx: &SinkContext<'_>) -> Result<bool, Self::Error> {
-        self.matches.push(GrepMatch {
-            path: self.path.to_string(),
-            line_number: ctx.line_number().unwrap_or(0),
-            content: String::from_utf8_lossy(ctx.bytes()).trim_end().to_string(),
-            is_context: true,
-        });
-        Ok(true)
-    }
-
-    fn context_break(&mut self, _: &Searcher) -> Result<bool, Self::Error> {
-        // Add a separator marker (empty line_number signals break)
-        self.matches.push(GrepMatch {
-            path: self.path.to_string(),
-            line_number: 0,
-            content: "--".to_string(),
-            is_context: true,
-        });
-        Ok(true)
+        let line = mat
+            .line_number()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(|| std::io::Error::other("search engine omitted line number"))?;
+        self.hits.push(line);
+        Ok(self.hits.len() < self.limit)
     }
 }
 
@@ -2722,6 +2757,9 @@ pub fn grep_repo_with_options(
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut recorder)?;
 
+    // The global match budget must select the same paths as the memory backend.
+    recorder.records.sort_by(|a, b| a.filepath.cmp(&b.filepath));
+
     // Collect matching files for -l and -c modes
     let mut file_matches: Vec<String> = Vec::new();
     let mut file_counts: Vec<(String, usize)> = Vec::new();
@@ -2740,9 +2778,6 @@ pub fn grep_repo_with_options(
             continue;
         }
 
-        let object = repo.find_object(entry.oid)?;
-        let blob = object.into_blob();
-
         let remaining = opts
             .max_count
             .map_or(usize::MAX, |max| max.saturating_sub(total_match_count));
@@ -2752,6 +2787,8 @@ pub fn grep_repo_with_options(
             break;
         }
 
+        let object = repo.find_object(entry.oid)?;
+        let blob = object.into_blob();
         let file_match_list = search_with_matcher(&path, &blob.data, &matcher, opts, remaining)?;
         let match_count = file_match_list.iter().filter(|m| !m.is_context).count();
 
@@ -2792,7 +2829,7 @@ pub struct BlobWalkOptions {
 /// Whether `path` is `prefix` itself or lives under it (`""` matches all).
 pub fn path_under_prefix(path: &str, prefix: &str) -> bool {
     let prefix = prefix.trim_matches('/');
-    prefix.is_empty() || path == prefix || path.starts_with(&format!("{prefix}/"))
+    wit_contracts::paths::relative(path.as_bytes(), prefix.as_bytes()).is_some()
 }
 
 /// Visit every UTF-8 text blob of `HEAD` in path order, skipping binaries,
@@ -2977,8 +3014,11 @@ pub fn ensure_repo_path_exists(repo: &gix::Repository, path: Option<&str>) -> an
         return Ok(());
     };
     let tree = repo.head_commit()?.tree()?;
-    if tree.lookup_entry_by_path(&path)?.is_none() {
+    let Some(entry) = tree.lookup_entry_by_path(&path)? else {
         anyhow::bail!("{}", not_found_message(repo, &path, true));
+    };
+    if !entry.mode().is_tree() {
+        anyhow::bail!("{path} is not a directory");
     }
     Ok(())
 }
@@ -3067,18 +3107,7 @@ pub fn head_with_ignore(
     ignore_patterns: &[String],
 ) -> anyhow::Result<String> {
     let content = read_file_with_ignore(repo, path, ignore_patterns)?;
-    let selected: Vec<&str> = content.lines().take(count).collect();
-
-    if number {
-        Ok(selected
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{:>6}  {}", i + 1, line))
-            .collect::<Vec<_>>()
-            .join("\n"))
-    } else {
-        Ok(selected.join("\n"))
-    }
+    Ok(crate::snapshot::head_from_text(&content, count, number))
 }
 
 /// Output the last N lines of a file (like POSIX tail)
@@ -3105,29 +3134,9 @@ pub fn tail_with_ignore(
     ignore_patterns: &[String],
 ) -> anyhow::Result<String> {
     let content = read_file_with_ignore(repo, path, ignore_patterns)?;
-    let all_lines: Vec<&str> = content.lines().collect();
-    let total = all_lines.len();
-
-    let (selected, start_line_num): (Vec<&str>, usize) = if let Some(start) = from_line {
-        // tail -n +N: output starting from line N (1-indexed)
-        let skip = start.saturating_sub(1);
-        (all_lines.into_iter().skip(skip).collect(), start)
-    } else {
-        // tail -n N: output last N lines
-        let skip = total.saturating_sub(count);
-        (all_lines.into_iter().skip(skip).collect(), skip + 1)
-    };
-
-    if number {
-        Ok(selected
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{:>6}  {}", start_line_num + i, line))
-            .collect::<Vec<_>>()
-            .join("\n"))
-    } else {
-        Ok(selected.join("\n"))
-    }
+    Ok(crate::snapshot::tail_from_text(
+        &content, count, from_line, number,
+    ))
 }
 
 /// Count lines in a byte slice. Empty data is 0 lines; any content starts at 1.
@@ -3174,7 +3183,7 @@ pub fn list_dir_with_ignore(
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut recorder)?;
 
-    let prefix = path.map(|s| s.trim_end_matches('/')).unwrap_or("");
+    let prefix = normalize_repo_path(path.unwrap_or(""));
 
     // Collect immediate children: deduplicate directory components
     let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -3188,25 +3197,15 @@ pub fn list_dir_with_ignore(
             continue;
         }
 
-        let relative = if prefix.is_empty() {
-            full_path.as_str()
-        } else if let Some(rest) = full_path.strip_prefix(prefix) {
-            if let Some(rest) = rest.strip_prefix('/') {
-                rest
-            } else {
-                continue;
-            }
-        } else {
+        let Some((lo, hi)) = wit_contracts::paths::child(full_path.as_bytes(), prefix.as_bytes())
+        else {
             continue;
         };
-
-        // Split into first component and rest
-        if let Some(slash_pos) = relative.find('/') {
-            // This blob is inside a subdirectory -- record the dir name
-            dirs.insert(relative[..slash_pos].to_string());
+        let name = full_path[lo..hi].to_string();
+        if hi < full_path.len() {
+            dirs.insert(name);
         } else {
-            // Direct child file
-            files.insert(relative.to_string(), entry.oid);
+            files.insert(name, entry.oid);
         }
     }
 
@@ -3283,18 +3282,13 @@ pub fn collect_tree(
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut recorder)?;
 
-    // Normalize the subdir path (remove trailing slash if present)
-    let subdir = subdir.map(|s| s.trim_end_matches('/'));
-
-    // Determine root label and prefix to strip
-    let (root_label, prefix_to_strip) = match subdir {
-        Some(dir) => (
-            dir.split('/').next_back().unwrap_or(dir).to_string(),
-            Some(dir),
-        ),
-        None => (".".to_string(), None),
-    };
-
+    let base = normalize_repo_path(subdir.unwrap_or(""));
+    let root_label = if base.is_empty() {
+        "."
+    } else {
+        base.rsplit('/').next().unwrap_or(&base)
+    }
+    .to_string();
     let mut builder = TreeBuilder::new(root_label);
 
     // Filter to only blobs (files) within the subdir and sort for consistent ordering
@@ -3308,33 +3302,17 @@ pub fn collect_tree(
                 .map(|path| !ignore_matcher.is_ignored(path))
                 .unwrap_or(false)
         })
-        .filter(|e| match prefix_to_strip {
-            Some(prefix) => {
-                let path = e.filepath.to_str().unwrap();
-                path.starts_with(prefix)
-                    && (path.len() == prefix.len()
-                        || path.as_bytes().get(prefix.len()) == Some(&b'/'))
-            }
-            None => true,
+        .filter_map(|entry| {
+            let path = entry.filepath.to_str().ok()?;
+            let start = wit_contracts::paths::relative(path.as_bytes(), base.as_bytes())?;
+            (start < path.len()).then_some((entry, &path[start..]))
         })
         .collect();
-    paths.sort_by_key(|e| &e.filepath);
+    paths.sort_by_key(|(_, path)| *path);
 
-    // Track current directory stack for navigating the tree
     let mut current_stack: Vec<&str> = Vec::new();
 
-    for entry in paths {
-        let path_str = entry.filepath.to_str().unwrap();
-
-        // Strip the prefix if we're in a subdir
-        let relative_path = match prefix_to_strip {
-            Some(prefix) => path_str
-                .strip_prefix(prefix)
-                .unwrap_or(path_str)
-                .trim_start_matches('/'),
-            None => path_str,
-        };
-
+    for (entry, relative_path) in paths {
         let parts: Vec<_> = relative_path.split('/').collect();
 
         // Find common prefix length with current stack
@@ -3423,29 +3401,40 @@ pub fn tree_overview_from_paths<'a>(
     if max_lines == 0 {
         return None;
     }
-    let prefix = subdir
-        .map(|s| s.trim_matches('/'))
-        .filter(|s| !s.is_empty());
+    let base = normalize_repo_path(subdir.unwrap_or(""));
+    let prefix = (!base.is_empty()).then_some(base.as_str());
     let mut paths: Vec<Vec<String>> = paths
         .into_iter()
-        .filter_map(|path| match prefix {
-            Some(prefix) => path
-                .strip_prefix(prefix)
-                .and_then(|rest| rest.strip_prefix('/'))
-                .map(str::to_string),
-            None => Some(path.to_string()),
+        .filter_map(|path| {
+            let start = wit_contracts::paths::relative(path.as_bytes(), base.as_bytes())?;
+            (start < path.len()).then(|| path[start..].split('/').map(str::to_string).collect())
         })
-        .map(|path| path.split('/').map(str::to_string).collect())
         .collect();
     paths.sort();
-    if tree_line_count(&paths, usize::MAX) <= max_lines {
+    // Each unique component prefix contributes one line at its level and
+    // every deeper level. Adjacent sorted paths share all repeated prefixes.
+    let mut counts = vec![0; paths.iter().map(Vec::len).max().unwrap_or(0)];
+    let mut previous: &[String] = &[];
+    for parts in &paths {
+        let shared = previous
+            .iter()
+            .zip(parts)
+            .take_while(|(a, b)| a == b)
+            .count();
+        for n in &mut counts[shared..parts.len()] {
+            *n += 1;
+        }
+        previous = parts;
+    }
+    let mut total = 0;
+    for n in &mut counts {
+        total += *n;
+        *n = total;
+    }
+    if total <= max_lines {
         return None;
     }
-    let deepest = paths.iter().map(Vec::len).max().unwrap_or(1);
-    let depth = (1..deepest)
-        .rev()
-        .find(|depth| tree_line_count(&paths, *depth) <= max_lines)
-        .unwrap_or(1);
+    let depth = wit_contracts::paths::tree_depth(&counts, max_lines);
 
     // Files under each directory cut off at `depth`.
     let mut collapsed: BTreeMap<Vec<String>, usize> = BTreeMap::new();
@@ -3478,17 +3467,6 @@ pub struct TreeOverview {
     pub files: usize,
     /// Even depth 1 had more entries than the limit, so the list was cut.
     pub clipped: bool,
-}
-
-/// Lines a tree prints when paths are cut to `depth` components.
-fn tree_line_count(paths: &[Vec<String>], depth: usize) -> usize {
-    let mut nodes = std::collections::HashSet::new();
-    for parts in paths {
-        for end in 1..=parts.len().min(depth) {
-            nodes.insert(&parts[..end]);
-        }
-    }
-    nodes.len()
 }
 
 fn render_overview(
@@ -4353,7 +4331,7 @@ mod tests {
         let metadata_path = repo_path.parent().unwrap().join(CACHE_METADATA_FILE);
 
         assert_eq!(repo.path(), repo_path);
-        assert!(cache_has_head_commit(&repo));
+        assert!(repo.head_commit().is_ok());
         assert!(!legacy_path.join("HEAD").exists());
         assert!(!legacy_path.join("objects").exists());
         assert!(repo_path.exists());
@@ -4593,6 +4571,58 @@ mod tests {
     }
 
     #[test]
+    fn inconsistent_metadata_never_authorizes_a_cache_hit() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("cache");
+        let (remote, original) = create_remote_with_default_branch(&temp, "trunk");
+        let resolved = default_cache_target("owner/repo", remote.to_str().unwrap()).unwrap();
+        let force = CacheAcquisitionMode::ForceInvalidate;
+        let stale = CacheAcquisitionMode::ServeStaleAndRevalidate;
+        drop(cache_github_repo_target(&resolved, &dir, force).unwrap());
+        let metadata_path = resolved.target.metadata_path(&dir);
+        let mut invalid = read_cache_metadata(&metadata_path).unwrap();
+        invalid.current_sha = "f".repeat(40);
+        let new_sha = commit_and_push_file(&temp, "trunk", "repaired\n");
+        assert_ne!(new_sha, original);
+        for contextual in [false, true] {
+            write_cache_metadata(&metadata_path, &invalid).unwrap();
+            assert!(
+                reusable_branch(stale, &resolved, &invalid, &resolved.target.repo_path(&dir))
+                    .is_none()
+            );
+            let repo = if contextual {
+                cache_github_repo_target_with_context(
+                    &OperationContext::default(),
+                    &resolved,
+                    &dir,
+                    stale,
+                )
+            } else {
+                cache_github_repo_target(&resolved, &dir, stale)
+            }
+            .unwrap();
+            assert_eq!(read_file(&repo, "README.md").unwrap(), "repaired\n");
+            assert_eq!(
+                read_cache_metadata(&metadata_path).unwrap().current_sha,
+                new_sha
+            );
+        }
+    }
+
+    #[test]
+    fn branch_move_cannot_publish_a_mismatched_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let (remote, _) = create_remote_with_default_branch(&temp, "trunk");
+        let resolved = default_cache_target("owner/repo", remote.to_str().unwrap()).unwrap();
+        commit_and_push_file(&temp, "trunk", "changed\n");
+        let dir = temp.path().join("cache");
+        let err = cache_github_repo_target(&resolved, &dir, CacheAcquisitionMode::ForceInvalidate)
+            .unwrap_err();
+        assert!(err.to_string().contains("branch changed while fetching"));
+        assert!(!resolved.target.metadata_path(&dir).exists());
+    }
+
+    #[test]
     fn cache_swr_serves_cached_first() {
         let temp = tempfile::tempdir().unwrap();
         let cache_dir = temp.path().join("cache");
@@ -4818,7 +4848,7 @@ mod tests {
 
         let stored = read_cache_metadata(&metadata_path).unwrap();
         assert_eq!(stored, metadata);
-        assert!(cache_metadata_is_usable(&metadata_path, &resolved));
+        assert!(read_cache_metadata(&metadata_path).is_ok_and(|m| m.matches_identity(&resolved)));
 
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
@@ -4850,16 +4880,16 @@ mod tests {
             resolved_cache_target_for_test("trunk", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         let metadata_path = resolved.target.metadata_path(temp.path());
 
-        assert!(!cache_metadata_is_usable(&metadata_path, &resolved));
+        assert!(!read_cache_metadata(&metadata_path).is_ok_and(|m| m.matches_identity(&resolved)));
 
         std::fs::create_dir_all(metadata_path.parent().unwrap()).unwrap();
         std::fs::write(&metadata_path, b"{").unwrap();
-        assert!(!cache_metadata_is_usable(&metadata_path, &resolved));
+        assert!(!read_cache_metadata(&metadata_path).is_ok_and(|m| m.matches_identity(&resolved)));
 
         let mut old_schema = CacheMetadata::new(&resolved, 100, 200);
         old_schema.cache_schema_version = 0;
         std::fs::write(&metadata_path, serde_json::to_vec(&old_schema).unwrap()).unwrap();
-        assert!(!cache_metadata_is_usable(&metadata_path, &resolved));
+        assert!(!read_cache_metadata(&metadata_path).is_ok_and(|m| m.matches_identity(&resolved)));
 
         let other_branch = resolved_cache_target_for_test(
             "release/v1",
@@ -4867,7 +4897,7 @@ mod tests {
         );
         let wrong_identity = CacheMetadata::new(&other_branch, 100, 200);
         std::fs::write(&metadata_path, serde_json::to_vec(&wrong_identity).unwrap()).unwrap();
-        assert!(!cache_metadata_is_usable(&metadata_path, &resolved));
+        assert!(!read_cache_metadata(&metadata_path).is_ok_and(|m| m.matches_identity(&resolved)));
     }
 
     #[test]
@@ -4881,23 +4911,23 @@ mod tests {
 
         create_bare_repo_with_commit(&temp, &repo_path);
         let repo = gix::open(&repo_path).unwrap();
-        assert!(cache_has_head_commit(&repo));
+        assert!(repo.head_commit().is_ok());
 
         write_cache_metadata(&metadata_path, &metadata).unwrap();
         let updated = CacheMetadata::new(&resolved, 300, 400);
         let temp_path = write_cache_metadata_temp(&metadata_path, &updated).unwrap();
 
         let repo = gix::open(&repo_path).unwrap();
-        assert!(cache_has_head_commit(&repo));
+        assert!(repo.head_commit().is_ok());
         assert_eq!(read_cache_metadata(&metadata_path).unwrap(), metadata);
-        assert!(cache_metadata_is_usable(&metadata_path, &resolved));
+        assert!(read_cache_metadata(&metadata_path).is_ok_and(|m| m.matches_identity(&resolved)));
 
         std::fs::write(&temp_path, b"{").unwrap();
 
         let repo = gix::open(&repo_path).unwrap();
-        assert!(cache_has_head_commit(&repo));
+        assert!(repo.head_commit().is_ok());
         assert_eq!(read_cache_metadata(&metadata_path).unwrap(), metadata);
-        assert!(cache_metadata_is_usable(&metadata_path, &resolved));
+        assert!(read_cache_metadata(&metadata_path).is_ok_and(|m| m.matches_identity(&resolved)));
 
         write_cache_metadata(&metadata_path, &updated).unwrap();
         assert_eq!(read_cache_metadata(&metadata_path).unwrap(), updated);
@@ -4915,13 +4945,13 @@ mod tests {
 
         create_bare_repo_with_commit(&temp, &repo_path);
         write_cache_metadata(&metadata_path, &metadata).unwrap();
-        assert!(cache_metadata_is_usable(&metadata_path, &resolved));
+        assert!(read_cache_metadata(&metadata_path).is_ok_and(|m| m.matches_identity(&resolved)));
 
         remove_cache_metadata(&metadata_path).unwrap();
 
         let repo = gix::open(&repo_path).unwrap();
-        assert!(cache_has_head_commit(&repo));
-        assert!(!cache_metadata_is_usable(&metadata_path, &resolved));
+        assert!(repo.head_commit().is_ok());
+        assert!(!read_cache_metadata(&metadata_path).is_ok_and(|m| m.matches_identity(&resolved)));
     }
 
     // ==================== Glob Matching Tests ====================
@@ -5182,7 +5212,7 @@ mod tests {
         run_git(&["init", "--bare", bare_repo.to_str().unwrap()], None);
 
         let repo = gix::open(&bare_repo).unwrap();
-        assert!(!cache_has_head_commit(&repo));
+        assert!(!repo.head_commit().is_ok());
     }
 
     #[test]
@@ -5217,7 +5247,7 @@ mod tests {
         );
 
         let repo = gix::open(&bare_repo).unwrap();
-        assert!(cache_has_head_commit(&repo));
+        assert!(repo.head_commit().is_ok());
     }
 
     #[test]

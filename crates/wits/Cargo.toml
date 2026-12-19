@@ -12,6 +12,7 @@ name = "wits"
 path = "src/bin/main.rs"
 
 [dependencies]
+wit-contracts = { path = "../wit-contracts" }
 anyhow.workspace = true
 reqwest.workspace = true
 serde.workspace = true

@@ -3,11 +3,14 @@
 //! This keeps the production CLI path working while sharing the same open /
 //! list / tree / read contract as the memory backend.
 
+mod branches;
 mod memory_ops;
+
+pub use branches::list_remote_branches_api;
 
 pub use memory_ops::{
     ensure_memory_paths_exist, filter_ignored_paths, grep_memory_snapshot, head_from_text,
-    list_remote_branches_api, read_memory_text, tail_from_text, walk_memory_text_blobs,
+    preview_text, read_memory_text, tail_from_text, walk_memory_text_blobs,
     walk_memory_text_blobs_filtered,
 };
 
@@ -220,15 +223,7 @@ fn collect_file_paths(
             .to_str()
             .map_err(|err| SnapshotError::Other(err.to_string()))?
             .to_string();
-        let include = if base.is_empty() {
-            true
-        } else {
-            full_path == base
-                || full_path
-                    .strip_prefix(base)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        };
-        if include {
+        if wit_contracts::paths::relative(full_path.as_bytes(), base.as_bytes()).is_some() {
             out.push(TreeEntry {
                 path: full_path,
                 kind: EntryKind::File,

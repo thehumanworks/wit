@@ -340,6 +340,30 @@ impl tokio::io::AsyncWrite for ThreadStdout {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+pub enum McpMode {
+    /// Recommended default: eight snapshot-first repository tools
+    Direct,
+    /// Experimental: one bounded native JavaScript code tool
+    Code,
+}
+
+/// Both public launchers expose the same mutually exclusive MCP surfaces.
+pub async fn serve_mode(mode: McpMode) -> anyhow::Result<()> {
+    use wit_contracts::mcp::Surface;
+    let registered = OPERATIONS
+        .iter()
+        .map(|op| op.name)
+        .collect::<std::collections::HashSet<_>>();
+    match wit_contracts::mcp::surface(mode == McpMode::Code, registered.len()) {
+        Some(Surface::Direct) => serve_stdio().await,
+        Some(Surface::Code) => {
+            crate::codemode::serve_stdio_with_worker(std::env::current_exe()?).await
+        }
+        None => anyhow::bail!("incomplete MCP operation registry"),
+    }
+}
+
 pub async fn serve_stdio() -> anyhow::Result<()> {
     ensure_rustls_provider();
     let service = WitMcpServer::new()

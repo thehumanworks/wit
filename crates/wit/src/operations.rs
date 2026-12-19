@@ -149,13 +149,17 @@ impl WitOperations {
             },
         ))
         .await?;
-        let handle = self.snapshot(&opened.snapshot_id)?;
-        self.aliases
+        // Another first-use call may have finished while the network read
+        // was pending. Every caller must use the winning immutable pin.
+        context.check()?;
+        let canonical = self
+            .aliases
             .lock()
             .map_err(|_| "snapshot alias lock was poisoned".to_string())?
             .entry(snapshot_id.to_string())
-            .or_insert(opened.snapshot_id);
-        Ok(handle)
+            .or_insert(opened.snapshot_id)
+            .clone();
+        self.snapshot(&canonical)
     }
 
     fn publish_snapshot(
@@ -255,7 +259,7 @@ fn implicit_open_target(snapshot_id: &str) -> Option<(String, Option<String>)> {
 }
 
 fn snapshot_id(repo: &str, commit_sha: &str) -> String {
-    format!("{repo}@{commit_sha}")
+    wit_contracts::refs::snapshot_id(repo, commit_sha)
 }
 
 fn resolve_requested_ref(
@@ -264,8 +268,25 @@ fn resolve_requested_ref(
     requested: &str,
 ) -> Result<ResolvedRef, String> {
     let requested = requested.trim();
+    if is_full_sha(requested) {
+        return Ok(commit_reference(requested));
+    }
+    resolve_listed_ref(&query_remote_refs(context, remote)?, requested)
+}
+
+fn commit_reference(requested: &str) -> ResolvedRef {
+    let sha = requested.to_ascii_lowercase();
+    ResolvedRef {
+        kind: ResolvedRefKind::Commit,
+        resolved_ref: sha.clone(),
+        fetch_ref: sha.clone(),
+        commit_sha: Some(sha),
+    }
+}
+
+fn resolve_listed_ref(refs: &RemoteRefs, requested: &str) -> Result<ResolvedRef, String> {
+    let requested = requested.trim();
     if requested.is_empty() || requested == "HEAD" {
-        let refs = query_remote_refs(context, remote)?;
         let sha = refs
             .branches
             .get(&refs.default_branch)
@@ -279,32 +300,35 @@ fn resolve_requested_ref(
         });
     }
     if is_full_sha(requested) {
-        return Ok(ResolvedRef {
-            kind: ResolvedRefKind::Commit,
-            resolved_ref: requested.to_ascii_lowercase(),
-            fetch_ref: requested.to_ascii_lowercase(),
-            commit_sha: Some(requested.to_ascii_lowercase()),
-        });
+        return Ok(commit_reference(requested));
     }
-
-    let refs = query_remote_refs(context, remote)?;
-    let branch_name = requested.strip_prefix("refs/heads/").unwrap_or(requested);
-    if let Some(sha) = refs.branches.get(branch_name) {
-        return Ok(ResolvedRef {
-            kind: ResolvedRefKind::Branch(branch_name.to_string()),
-            resolved_ref: format!("refs/heads/{branch_name}"),
-            fetch_ref: format!("refs/heads/{branch_name}"),
-            commit_sha: Some(sha.clone()),
-        });
-    }
-    let tag_name = requested.strip_prefix("refs/tags/").unwrap_or(requested);
-    if let Some(sha) = refs.tags.get(tag_name) {
-        return Ok(ResolvedRef {
-            kind: ResolvedRefKind::Tag,
-            resolved_ref: format!("refs/tags/{tag_name}"),
-            fetch_ref: format!("refs/tags/{tag_name}"),
-            commit_sha: Some(sha.clone()),
-        });
+    use wit_contracts::refs::Choice;
+    let branch = requested.strip_prefix("refs/heads/");
+    let tag = requested.strip_prefix("refs/tags/");
+    let name = branch.or(tag).unwrap_or(requested);
+    match wit_contracts::refs::choose(
+        branch.is_some(),
+        tag.is_some(),
+        refs.branches.contains_key(name),
+        refs.tags.contains_key(name),
+    ) {
+        Choice::Branch => {
+            return Ok(ResolvedRef {
+                kind: ResolvedRefKind::Branch(name.to_string()),
+                resolved_ref: format!("refs/heads/{name}"),
+                fetch_ref: format!("refs/heads/{name}"),
+                commit_sha: refs.branches.get(name).cloned(),
+            });
+        }
+        Choice::Tag => {
+            return Ok(ResolvedRef {
+                kind: ResolvedRefKind::Tag,
+                resolved_ref: format!("refs/tags/{name}"),
+                fetch_ref: format!("refs/tags/{name}"),
+                commit_sha: refs.tags.get(name).cloned(),
+            });
+        }
+        Choice::Missing => {}
     }
     Err(format!(
         "ref '{requested}' was not found as a branch or tag; full 40-character commit SHAs are also accepted"
@@ -312,7 +336,7 @@ fn resolve_requested_ref(
 }
 
 fn is_full_sha(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    wit_contracts::refs::full_sha(value.as_bytes())
 }
 
 fn query_remote_refs(context: &OperationContext, remote: &str) -> Result<RemoteRefs, String> {
@@ -373,12 +397,7 @@ fn query_remote_refs(context: &OperationContext, remote: &str) -> Result<RemoteR
     })
 }
 
-fn list_remote_refs(
-    context: &OperationContext,
-    repo: &str,
-    remote: &str,
-) -> Result<Vec<RefItem>, String> {
-    let refs = query_remote_refs(context, remote)?;
+fn listed_ref_items(repo: &str, refs: RemoteRefs) -> Vec<RefItem> {
     let mut items = Vec::with_capacity(refs.branches.len() + refs.tags.len());
     for (name, commit_sha) in refs.branches {
         items.push(RefItem {
@@ -400,7 +419,7 @@ fn list_remote_refs(
             commit_sha,
         });
     }
-    Ok(items)
+    items
 }
 
 fn clone_snapshot(
@@ -433,7 +452,7 @@ fn clone_snapshot(
         &["rev-parse", "HEAD^{commit}"],
         "verify cloned snapshot",
     )?;
-    if actual != expected_sha {
+    if !wit_contracts::refs::same_commit(actual.as_bytes(), expected_sha.as_bytes()) {
         return Err(format!(
             "snapshot changed while being pinned: expected {expected_sha}, cloned {actual}; retry wit_open"
         ));
@@ -451,7 +470,7 @@ fn fetch_snapshot(
     repo: &str,
     remote: &str,
     fetch_ref: &str,
-    resolved_ref: &str,
+    expected_sha: &str,
 ) -> Result<(SnapshotRecord, String), String> {
     let temp_dir = tempfile::Builder::new()
         .prefix("wit-snapshot-")
@@ -476,9 +495,9 @@ fn fetch_snapshot(
         &["rev-parse", "FETCH_HEAD^{commit}"],
         "resolve fetched snapshot commit",
     )?;
-    if is_full_sha(resolved_ref) && commit_sha != resolved_ref {
+    if !wit_contracts::refs::same_commit(expected_sha.as_bytes(), commit_sha.as_bytes()) {
         return Err(format!(
-            "remote resolved commit {commit_sha}, not requested commit {resolved_ref}"
+            "ref changed while being pinned: expected {expected_sha}, fetched {commit_sha}. Retry wit_open"
         ));
     }
     run_git_with_context(
@@ -687,14 +706,25 @@ fn walk_tree(
 }
 
 fn relative_depth(path: &str, base_path: &str) -> Option<usize> {
-    let relative = if base_path.is_empty() {
-        path
-    } else if path == base_path {
-        return Some(0);
-    } else {
-        path.strip_prefix(&format!("{base_path}/"))?
-    };
-    Some(relative.split('/').count())
+    wit_contracts::paths::depth(path.as_bytes(), base_path.as_bytes())
+}
+
+/// Binary and oversized blobs are outside the text scan. Transport, API,
+/// cancellation and memory-budget failures must not look like an empty match.
+async fn scannable_blob(
+    context: &OperationContext,
+    memory: &MemorySnapshot<ReqwestGitHubClient>,
+    sha: &str,
+    max_bytes: u64,
+) -> Result<Option<String>, String> {
+    match context
+        .wait(memory.blob_text_by_sha(sha, max_bytes))
+        .await?
+    {
+        Ok(text) => Ok(Some(text)),
+        Err(SnapshotError::BinaryFile(_) | SnapshotError::OversizedBlob(_)) => Ok(None),
+        Err(err) => Err(snapshot_error(err)),
+    }
 }
 
 async fn list_memory_snapshot_window(
@@ -709,6 +739,14 @@ async fn list_memory_snapshot_window(
     let memory = snapshot
         .memory()
         .ok_or_else(|| "list_memory_snapshot_window requires a memory snapshot".to_string())?;
+    if !base_path.is_empty() {
+        let entry = memory
+            .entry(base_path)
+            .ok_or_else(|| format!("path not found: {base_path}"))?;
+        if entry.kind != EntryKind::Dir {
+            return Err(format!("{base_path} is not a directory"));
+        }
+    }
     let mut seen = 0usize;
     let mut items = Vec::with_capacity(limit.min(MAX_PAGE_ITEMS + 1));
     for entry in memory.walk_entries() {
@@ -716,7 +754,7 @@ async fn list_memory_snapshot_window(
         let Some(entry_depth) = relative_depth(&entry.path, base_path) else {
             continue;
         };
-        if entry_depth == 0 || entry_depth > depth {
+        if !wit_contracts::mcp::allowed(entry_depth, 1, depth) {
             continue;
         }
         if seen < offset {
@@ -731,10 +769,9 @@ async fn list_memory_snapshot_window(
             EntryKind::File => "file",
         };
         let lines = if include_metadata && entry.kind == EntryKind::File && !entry.sha.is_empty() {
-            match memory.blob_text_by_sha(&entry.sha, 4 * 1024 * 1024).await {
-                Ok(text) => Some(text.lines().count()),
-                Err(_) => None,
-            }
+            scannable_blob(context, memory, &entry.sha, 4 * 1024 * 1024)
+                .await?
+                .map(|text| text.lines().count())
         } else {
             None
         };
@@ -778,19 +815,21 @@ async fn read_memory_snapshot_window(
         .map_err(snapshot_error)?;
     context.check()?;
     let lines = text.lines().collect::<Vec<_>>();
-    let end = requested_end.unwrap_or(lines.len()).min(lines.len());
-    if requested_start > lines.len().saturating_add(1) {
-        return Err(format!(
+    let (start, stop) = wit_contracts::lines::read_page(
+        lines.len(),
+        requested_start,
+        requested_end.unwrap_or(usize::MAX),
+        offset,
+        limit,
+    )
+    .ok_or_else(|| {
+        format!(
             "start_line {requested_start} exceeds file length {}",
             lines.len()
-        ));
-    }
-    let page_start = requested_start.saturating_add(offset);
-    if page_start > end {
-        return Ok(Vec::new());
-    }
-    Ok((page_start..=end)
-        .take(limit)
+        )
+    })?;
+    Ok((start..stop)
+        .map(|index| index + 1)
         .map(|line_number| ReadLineItem {
             snapshot_id: snapshot.snapshot_id().to_string(),
             repo: snapshot.repo().to_string(),
@@ -813,13 +852,20 @@ fn list_snapshot_window(
     offset: usize,
     limit: usize,
 ) -> Result<Vec<ListItem>, String> {
+    let mut found = base_path.is_empty();
     let mut seen = 0usize;
     let mut items = Vec::with_capacity(limit.min(MAX_PAGE_ITEMS + 1));
     walk_tree(context, snapshot, |entry| {
         let Some(entry_depth) = relative_depth(&entry.path, base_path) else {
             return Ok(true);
         };
-        if entry_depth == 0 || entry_depth > depth {
+        if entry_depth == 0 {
+            if entry.kind != "tree" {
+                return Err(format!("{base_path} is not a directory"));
+            }
+            found = true;
+        }
+        if !wit_contracts::mcp::allowed(entry_depth, 1, depth) {
             return Ok(true);
         }
         if seen < offset {
@@ -853,6 +899,9 @@ fn list_snapshot_window(
         seen += 1;
         Ok(true)
     })?;
+    if !found {
+        return Err(format!("path not found: {base_path}"));
+    }
     Ok(items)
 }
 
@@ -891,7 +940,7 @@ fn compile_globs(globs: &[String]) -> Result<Option<GlobSet>, String> {
 }
 
 fn path_has_prefix(path: &str, prefix: &str) -> bool {
-    prefix.is_empty() || path == prefix || path.starts_with(&format!("{prefix}/"))
+    wit_contracts::paths::relative(path.as_bytes(), prefix.as_bytes()).is_some()
 }
 
 struct SearchPathFilters {
@@ -949,8 +998,13 @@ fn search_snapshot_window(
                     return Ok(false);
                 }
                 let match_line = line_index + 1;
-                let start_line = match_line.saturating_sub(context_lines).max(1);
-                let end_line = (match_line + context_lines).min(lines.len());
+                let (start, end_line) = wit_contracts::lines::around(
+                    lines.len(),
+                    line_index,
+                    context_lines,
+                    context_lines,
+                );
+                let start_line = start + 1;
                 let source_lines = (start_line..=end_line)
                     .map(|line_number| SourceLine {
                         line_number,
@@ -1007,13 +1061,10 @@ async fn search_memory_snapshot_window(
         {
             continue;
         }
-        let Some(size) = entry.size else {
-            continue;
-        };
-        if size > max_blob {
+        if entry.size.is_some_and(|size| size > max_blob) {
             continue;
         }
-        let Ok(text) = memory.blob_text_by_sha(&entry.sha, max_blob).await else {
+        let Some(text) = scannable_blob(context, memory, &entry.sha, max_blob).await? else {
             continue;
         };
         let lines = text.lines().collect::<Vec<_>>();
@@ -1030,8 +1081,13 @@ async fn search_memory_snapshot_window(
                     return Ok(items);
                 }
                 let match_line = line_index + 1;
-                let start_line = match_line.saturating_sub(context_lines).max(1);
-                let end_line = (match_line + context_lines).min(lines.len());
+                let (start, end_line) = wit_contracts::lines::around(
+                    lines.len(),
+                    line_index,
+                    context_lines,
+                    context_lines,
+                );
+                let start_line = start + 1;
                 let source_lines = (start_line..=end_line)
                     .map(|line_number| SourceLine {
                         line_number,
@@ -1077,19 +1133,21 @@ fn read_snapshot_window(
     )?;
     let text = blob_text(context, snapshot, &oid, 16 * 1024 * 1024)?;
     let lines = text.lines().collect::<Vec<_>>();
-    let end = requested_end.unwrap_or(lines.len()).min(lines.len());
-    if requested_start > lines.len().saturating_add(1) {
-        return Err(format!(
+    let (start, stop) = wit_contracts::lines::read_page(
+        lines.len(),
+        requested_start,
+        requested_end.unwrap_or(usize::MAX),
+        offset,
+        limit,
+    )
+    .ok_or_else(|| {
+        format!(
             "start_line {requested_start} exceeds file length {}",
             lines.len()
-        ));
-    }
-    let page_start = requested_start.saturating_add(offset);
-    if page_start > end {
-        return Ok(Vec::new());
-    }
-    Ok((page_start..=end)
-        .take(limit)
+        )
+    })?;
+    Ok((start..stop)
+        .map(|index| index + 1)
         .map(|line_number| ReadLineItem {
             snapshot_id: snapshot.snapshot_id().to_string(),
             repo: snapshot.repo().to_string(),
@@ -1243,11 +1301,19 @@ fn rank_context(mut matches: Vec<SearchItem>, queries: &[String]) -> Vec<Context
     let mut merged: Vec<ContextItem> = Vec::new();
     for item in matches {
         if let Some(previous) = merged.last_mut()
-            && previous.path == item.path
-            && previous.blob_sha == item.blob_sha
-            && item.start_line <= previous.end_line.saturating_add(1)
+            && let Some(end) = wit_contracts::mcp::merge(
+                previous.snapshot_id == item.snapshot_id
+                    && previous.repo == item.repo
+                    && previous.commit_sha == item.commit_sha
+                    && previous.path == item.path
+                    && previous.blob_sha == item.blob_sha,
+                previous.start_line,
+                previous.end_line,
+                item.start_line,
+                item.end_line,
+            )
         {
-            previous.end_line = previous.end_line.max(item.end_line);
+            previous.end_line = end;
             previous.score += 1;
             if !previous.queries.contains(&item.query) {
                 previous.queries.push(item.query);
@@ -1288,7 +1354,7 @@ fn rank_context(mut matches: Vec<SearchItem>, queries: &[String]) -> Vec<Context
                     .iter()
                     .any(|line| line.text.contains(query.as_str()))
             })
-            .count() as i64;
+            .count() as u32;
         let path_hits = queries
             .iter()
             .filter(|query| {
@@ -1296,9 +1362,10 @@ fn rank_context(mut matches: Vec<SearchItem>, queries: &[String]) -> Vec<Context
                     .to_ascii_lowercase()
                     .contains(&query.to_ascii_lowercase())
             })
-            .count() as i64;
-        let position_bonus = 20_i64.saturating_sub((item.start_line / 100) as i64);
-        item.score = exact_hits * 100 + path_hits * 25 + hit_count * 10 + position_bonus;
+            .count() as u32;
+        // compile_queries caps queries at 20 and the candidate cap is 5,000.
+        item.score =
+            wit_contracts::mcp::score(exact_hits, path_hits, hit_count as u32, item.start_line);
         if exact_hits > 0 {
             item.ranking_reasons
                 .push(format!("{exact_hits} exact query text hit(s)"));
@@ -1547,7 +1614,8 @@ where
                 tool: tool.to_string(),
                 snapshot_id: snapshot_id.map(str::to_string),
                 fingerprint: fingerprint.to_string(),
-                offset: offset + window.len(),
+                offset: wit_contracts::mcp::continuation(offset, window.len(), has_more)
+                    .ok_or("invalid continuation offset: no representable next item")?,
             })?)
         } else {
             None
@@ -1568,20 +1636,29 @@ where
             rendered_text,
         };
         stabilize_serialized_size(&mut page)?;
-        if page.budget.serialized_bytes <= max_bytes {
-            if page.items.is_empty() && page.has_more {
+        use wit_contracts::mcp::Action;
+        match wit_contracts::mcp::page(
+            window.len(),
+            has_more,
+            page.budget.serialized_bytes,
+            max_bytes,
+        ) {
+            Action::Emit => return Ok(page),
+            Action::Shrink => {
+                window.pop();
+                has_more = true;
+            }
+            Action::Reject if window.is_empty() && !has_more => {
+                return Err(format!(
+                    "max_bytes {max_bytes} is too small for the {tool} response envelope"
+                ));
+            }
+            Action::Reject => {
                 return Err(format!(
                     "max_bytes {max_bytes} cannot fit one {tool} item plus its provenance envelope"
                 ));
             }
-            return Ok(page);
         }
-        if window.pop().is_none() {
-            return Err(format!(
-                "max_bytes {max_bytes} is too small for the {tool} response envelope"
-            ));
-        }
-        has_more = true;
     }
 }
 
@@ -1607,6 +1684,9 @@ fn stabilize_compact_size<T: Serialize>(
             .map_err(|err| format!("failed to serialize MCP response: {err}"))?
             .len();
         if budget(response).serialized_bytes == size {
+            if size > budget(response).requested_bytes {
+                return Err("max_bytes cannot fit the compact response envelope".into());
+            }
             return Ok(());
         }
         update_budget(budget(response), size);
@@ -1616,10 +1696,9 @@ fn stabilize_compact_size<T: Serialize>(
 
 fn update_budget(budget: &mut BudgetInfo, serialized_bytes: usize) {
     budget.serialized_bytes = serialized_bytes;
-    budget.remaining_bytes = budget.requested_bytes.saturating_sub(serialized_bytes);
-    budget.warning = (serialized_bytes.saturating_mul(5)
-        >= budget.requested_bytes.saturating_mul(4))
-    .then(|| {
+    let (remaining, warn) = wit_contracts::mcp::budget(serialized_bytes, budget.requested_bytes);
+    budget.remaining_bytes = remaining;
+    budget.warning = warn.then(|| {
         "response is near max_bytes; return fewer fields or continue with next_cursor".to_string()
     });
 }
@@ -1744,11 +1823,13 @@ fn cursor_offset(
         return Ok(0);
     };
     let decoded = decode_cursor(cursor)?;
-    if decoded.version != 1
-        || decoded.tool != tool
-        || decoded.snapshot_id.as_deref() != snapshot_id
-        || decoded.fingerprint != fingerprint
-    {
+    if !wit_contracts::mcp::resume(
+        decoded.version,
+        decoded.tool == tool,
+        decoded.snapshot_id.as_deref() == snapshot_id,
+        decoded.fingerprint == fingerprint,
+        decoded.offset,
+    ) {
         return Err(
             "continuation cursor does not match this tool, snapshot, or normalized arguments"
                 .to_string(),
@@ -1759,12 +1840,22 @@ fn cursor_offset(
 
 fn validate_budget(value: Option<usize>) -> Result<usize, String> {
     let value = value.unwrap_or(DEFAULT_BUDGET_BYTES);
-    if !(MIN_BUDGET_BYTES..=MAX_BUDGET_BYTES).contains(&value) {
+    if !wit_contracts::mcp::allowed(value, MIN_BUDGET_BYTES, MAX_BUDGET_BYTES) {
         return Err(format!(
             "max_bytes must be between {MIN_BUDGET_BYTES} and {MAX_BUDGET_BYTES}"
         ));
     }
     Ok(value)
+}
+
+fn validate_context_lines(value: Option<usize>, default: usize) -> Result<usize, String> {
+    let lines = value.unwrap_or(default);
+    if !wit_contracts::mcp::allowed(lines, 0, MAX_CONTEXT_LINES) {
+        return Err(format!(
+            "context_lines must be between 0 and {MAX_CONTEXT_LINES}"
+        ));
+    }
+    Ok(lines)
 }
 
 fn validate_page_items(value: Option<usize>) -> Result<usize, String> {
@@ -1778,7 +1869,7 @@ fn validate_range(
     name: &str,
 ) -> Result<usize, String> {
     let value = value.unwrap_or(default);
-    if value == 0 || value > max {
+    if !wit_contracts::mcp::allowed(value, 1, max) {
         return Err(format!("{name} must be between 1 and {max}"));
     }
     Ok(value)
@@ -2256,6 +2347,236 @@ mod tests {
         assert_eq!(first_context.check().unwrap_err(), "operation cancelled");
         assert!(operations.snapshot(&snapshot_id).is_ok());
         assert_eq!(operations.snapshots.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn explicit_refs_never_fall_back_to_another_namespace() {
+        let refs = RemoteRefs {
+            default_branch: "main".into(),
+            branches: BTreeMap::from([
+                ("main".into(), "a".repeat(40)),
+                ("v1".into(), "b".repeat(40)),
+                ("refs/tags/v1".into(), "c".repeat(40)),
+            ]),
+            tags: BTreeMap::from([
+                ("v1".into(), "d".repeat(40)),
+                ("refs/heads/missing".into(), "e".repeat(40)),
+            ]),
+        };
+        assert_eq!(
+            resolve_listed_ref(&refs, "v1").unwrap().resolved_ref,
+            "refs/heads/v1"
+        );
+        assert_eq!(
+            resolve_listed_ref(&refs, "refs/tags/v1")
+                .unwrap()
+                .commit_sha
+                .unwrap(),
+            "d".repeat(40)
+        );
+        assert!(resolve_listed_ref(&refs, "refs/heads/missing").is_err());
+    }
+
+    #[tokio::test]
+    async fn racing_implicit_opens_share_the_first_alias_pin_even_if_the_branch_moves() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        Mock::given(path("/repos/acme/demo"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"default_branch":"main","private":false})),
+            )
+            .mount(&server)
+            .await;
+        let calls = AtomicUsize::new(0);
+        Mock::given(path("/repos/acme/demo/commits/main"))
+            .respond_with(move |_: &wiremock::Request| {
+                let sha = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "a"
+                } else {
+                    "b"
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "sha": sha.repeat(40), "commit":{"tree":{"sha":"tree"}}
+                }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/repos/acme/demo/git/trees/tree"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tree":[]})))
+            .mount(&server)
+            .await;
+        let ops = WitOperations::with_memory_github_client(
+            ReqwestGitHubClient::new(server.uri(), None).unwrap(),
+        );
+        let context = OperationContext::default();
+        let alias = "acme/demo@main";
+        let (a, b) = tokio::join!(
+            ops.snapshot_or_open(&context, alias),
+            ops.snapshot_or_open(&context, alias)
+        );
+        let winner = ops.snapshot_or_open(&context, alias).await.unwrap();
+        assert_eq!(a.unwrap().snapshot_id(), winner.snapshot_id());
+        assert_eq!(b.unwrap().snapshot_id(), winner.snapshot_id());
+    }
+
+    #[tokio::test]
+    async fn memory_scans_never_report_a_rate_limit_as_an_empty_result() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        Mock::given(path("/repos/acme/demo/git/blobs/b"))
+            .respond_with(ResponseTemplate::new(429).set_body_string("rate limit"))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let snapshot = snapshot_from_tree_json(
+            Arc::new(ReqwestGitHubClient::new(server.uri(), None).unwrap()),
+            "acme/demo",
+            "main",
+            "c",
+            "tree",
+            r#"{"tree":[{"path":"example.rs","type":"blob","sha":"b","size":16}]}"#,
+            MemoryBackendLimits::default(),
+        )
+        .unwrap();
+        let context = OperationContext::default();
+        let ops = WitOperations::with_backend(CliSnapshotBackend::Memory);
+        let id = "acme/demo@c".to_owned();
+        ops.publish_snapshot(
+            &context,
+            id.clone(),
+            SnapshotRecord::Memory {
+                snapshot: Arc::new(snapshot),
+                snapshot_id: id.clone(),
+            },
+        )
+        .unwrap();
+        let list = ops
+            .list(
+                &context,
+                ListArgs {
+                    snapshot_id: id.clone(),
+                    include_metadata: true,
+                    ..ListArgs::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let search = ops
+            .search_code(
+                &context,
+                SearchCodeArgs {
+                    snapshot_id: id.clone(),
+                    queries: vec!["fn".into()],
+                    ..SearchCodeArgs::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let evidence = ops
+            .context(
+                &context,
+                ContextArgs {
+                    snapshot_id: id.clone(),
+                    queries: vec!["fn".into()],
+                    ..ContextArgs::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let symbols = ops
+            .ast(
+                &context,
+                AstArgs {
+                    snapshot_id: id,
+                    ..AstArgs::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        for message in [list, search, evidence, symbols] {
+            assert!(message.contains("rate limit"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_context_means_only_the_matching_line() {
+        for (ops, snapshot_id) in [
+            operations_with_memory_snapshot(),
+            operations_with_snapshot(),
+        ] {
+            let context = OperationContext::default();
+            let page = ops
+                .search_code(
+                    &context,
+                    SearchCodeArgs {
+                        snapshot_id: snapshot_id.clone(),
+                        queries: vec![".".into()],
+                        context_lines: Some(0),
+                        ..SearchCodeArgs::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(!page.items.is_empty());
+            for item in page.items {
+                assert_eq!(
+                    (item.start_line, item.end_line),
+                    (item.match_line, item.match_line)
+                );
+                assert_eq!(item.lines.len(), 1);
+            }
+            for path in ["no/such/path", "README.md"] {
+                let result = ops
+                    .list(
+                        &context,
+                        ListArgs {
+                            snapshot_id: snapshot_id.clone(),
+                            path: Some(path.to_owned()),
+                            ..ListArgs::default()
+                        },
+                    )
+                    .await;
+                assert!(result.is_err(), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_and_page_cannot_wrap_or_stall() {
+        for offset in [0, usize::MAX] {
+            let token = encode_cursor(&CursorToken {
+                version: 1,
+                tool: "wit_read".into(),
+                snapshot_id: None,
+                fingerprint: "same".into(),
+                offset,
+            })
+            .unwrap();
+            assert!(cursor_offset("wit_read", None, "same", Some(&token)).is_err());
+        }
+        assert!(
+            paginate_window(
+                "test",
+                None,
+                "same",
+                usize::MAX - 1,
+                vec![1, 2],
+                1,
+                4096,
+                false,
+                |_| String::new()
+            )
+            .is_err()
+        );
+        assert!(
+            paginate_window("test", None, "same", 0, vec![1], 1, 1, false, |_| {
+                String::new()
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -3052,7 +3373,10 @@ impl WitOperations {
                     &args.repo,
                     &remote,
                     &resolved.fetch_ref,
-                    &resolved.resolved_ref,
+                    resolved
+                        .commit_sha
+                        .as_deref()
+                        .ok_or("ref omitted its commit")?,
                 )?;
                 (
                     record,
@@ -3145,22 +3469,26 @@ impl WitOperations {
         let max_items = validate_page_items(args.max_items)?;
         let max_bytes = validate_budget(args.max_bytes)?;
         let remote = github_remote_url(&args.repo)?;
-        let mut refs = list_remote_refs(context, &args.repo, &remote)?;
-        if let Some(reference) = args.reference.as_deref() {
-            let resolved = resolve_requested_ref(context, &remote, reference)?;
-            if !refs
+        let listing = query_remote_refs(context, &remote)?;
+        let requested = args
+            .reference
+            .as_deref()
+            .map(|reference| resolve_listed_ref(&listing, reference).map(|r| (reference, r)))
+            .transpose()?;
+        let mut refs = listed_ref_items(&args.repo, listing);
+        if let Some((reference, resolved)) = requested
+            && !refs
                 .iter()
                 .any(|item| item.resolved_ref == resolved.resolved_ref)
-            {
-                refs.push(RefItem {
-                    repo: args.repo.clone(),
-                    name: reference.to_string(),
-                    kind: resolved.kind.label().to_string(),
-                    resolved_ref: resolved.resolved_ref,
-                    commit_sha: resolved.commit_sha.unwrap_or_else(|| reference.to_string()),
-                    is_default: false,
-                });
-            }
+        {
+            refs.push(RefItem {
+                repo: args.repo.clone(),
+                name: reference.to_string(),
+                kind: resolved.kind.label().to_string(),
+                resolved_ref: resolved.resolved_ref,
+                commit_sha: resolved.commit_sha.unwrap_or_else(|| reference.to_string()),
+                is_default: false,
+            });
         }
         refs.sort_by(|left, right| {
             (!left.is_default, &left.kind, &left.name).cmp(&(
@@ -3217,7 +3545,10 @@ impl WitOperations {
             &fingerprint,
             args.cursor.as_deref(),
         )?;
-        let fetch_limit = (offset + max_items + 1).min(MAX_GITHUB_REPOS);
+        if offset >= MAX_GITHUB_REPOS {
+            return Err("continuation offset exceeds GitHub search limit".into());
+        }
+        let fetch_limit = wit_contracts::lines::advance(offset, max_items + 1, MAX_GITHUB_REPOS);
         let results = GitHubSearchClient::new()
             .search_repositories_with_context(
                 context,
@@ -3347,12 +3678,8 @@ impl WitOperations {
         let globs = compile_globs(&include_globs)?;
         let path_prefix = normalize_repo_path(args.path_prefix.as_deref().unwrap_or(""))?;
         let excludes = compile_globs(&args.exclude)?;
-        let context_lines = validate_range(
-            args.context_lines,
-            DEFAULT_SEARCH_CONTEXT_LINES,
-            MAX_CONTEXT_LINES,
-            "context_lines",
-        )?;
+        let context_lines =
+            validate_context_lines(args.context_lines, DEFAULT_SEARCH_CONTEXT_LINES)?;
         let max_results = validate_range(
             args.max_results,
             DEFAULT_SEARCH_RESULTS,
@@ -3557,7 +3884,7 @@ impl WitOperations {
                 return Ok(true);
             }
             candidates.push((entry.path.clone(), entry.oid.clone(), file_language));
-            Ok(candidates.len() < max_files)
+            Ok(wit_contracts::ast::fits(candidates.len(), 1, 0, max_files))
         })?;
 
         // Phase 2: parse each candidate and window the items.
@@ -3572,13 +3899,12 @@ impl WitOperations {
         'files: for (path, oid, file_language) in candidates {
             context.check()?;
             let text = if let Some(memory) = snapshot.memory() {
-                match memory
-                    .blob_text_by_sha(&oid, ast::MAX_AST_SOURCE_BYTES as u64)
-                    .await
-                {
-                    Ok(text) => text,
-                    Err(_) => continue,
-                }
+                let Some(text) =
+                    scannable_blob(context, memory, &oid, ast::MAX_AST_SOURCE_BYTES as u64).await?
+                else {
+                    continue;
+                };
+                text
             } else if let Some(blobs) = blobs.as_mut() {
                 match blobs.text(context, &oid, ast::MAX_AST_SOURCE_BYTES)? {
                     Some(text) => text,
@@ -3598,7 +3924,7 @@ impl WitOperations {
                     Err(ast::AstError::Query(message)) => {
                         return Err(format!("invalid tree-sitter query: {message}"));
                     }
-                    Err(_) => continue,
+                    Err(error) => return Err(format!("{path}: {error}")),
                 },
                 None => match ast::symbols(file_language, &text, &filter) {
                     Ok(symbols) => symbols
@@ -3607,7 +3933,7 @@ impl WitOperations {
                             ast_item_from_symbol(&snapshot, &path, &oid, file_language, symbol)
                         })
                         .collect(),
-                    Err(_) => continue,
+                    Err(error) => return Err(format!("{path}: {error}")),
                 },
             };
             for item in file_items {
@@ -3733,12 +4059,7 @@ impl WitOperations {
         let snapshot = self.snapshot_or_open(context, &args.snapshot_id).await?;
         let queries = compile_queries(&args.queries)?;
         let globs = compile_globs(&args.globs)?;
-        let context_lines = validate_range(
-            args.context_lines,
-            DEFAULT_CONTEXT_LINES,
-            MAX_CONTEXT_LINES,
-            "context_lines",
-        )?;
+        let context_lines = validate_context_lines(args.context_lines, DEFAULT_CONTEXT_LINES)?;
         let max_results = validate_range(
             args.max_results,
             DEFAULT_CONTEXT_RESULTS,

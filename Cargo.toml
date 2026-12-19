@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/wit-contracts",
     "crates/wit",
     "crates/wit-quickjs-spike",
     "crates/wit-snapshot",

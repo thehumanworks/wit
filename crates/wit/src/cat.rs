@@ -42,30 +42,52 @@ pub(super) struct Format {
 }
 
 impl Format {
-    pub(super) fn print<'a>(&self, first: usize, lines: impl Iterator<Item = &'a str>) {
-        let mut line_num = first - 1;
-        let mut prev_blank = false;
-        for line in lines {
+    pub(super) fn print(&self, first: usize, text: &str, section: bool) {
+        let mut nonblank = first - 1;
+        let mut previous_blank = false;
+        for (index, raw) in text.split_inclusive('\n').enumerate() {
+            let (line, ending) = if let Some(body) = raw.strip_suffix("\r\n") {
+                (body, "\r\n")
+            } else if let Some(body) = raw.strip_suffix('\n') {
+                (body, "\n")
+            } else {
+                (raw, "")
+            };
             let blank = line.is_empty();
-            if self.squeeze_blank && blank && prev_blank {
+            let (emit, numbered) = wit_contracts::lines::cat_action(
+                blank,
+                previous_blank,
+                self.squeeze_blank,
+                self.number,
+                self.number_nonblank,
+            );
+            previous_blank = blank;
+            if !emit {
                 continue;
             }
-            prev_blank = blank;
-            let mut output = line.to_string();
-            if self.show_tabs || self.show_all {
-                output = output.replace('\t', "^I");
+            let mut output = String::new();
+            if numbered {
+                nonblank += 1;
+                let line_num = if self.number_nonblank {
+                    nonblank
+                } else {
+                    first + index
+                };
+                output = format!("{line_num:>6}  ");
+            } else if self.number_nonblank && (self.show_ends || self.show_all) {
+                output.push_str("        ");
             }
-            if self.show_ends || self.show_all {
+            if self.show_tabs || self.show_all {
+                output.push_str(&line.replace('\t', "^I"));
+            } else {
+                output.push_str(line);
+            }
+            if (self.show_ends || self.show_all) && !ending.is_empty() {
                 output.push('$');
             }
-            if self.number_nonblank && blank {
-                println!("        {output}");
-            } else if self.number || self.number_nonblank {
-                line_num += 1;
-                println!("{line_num:>6}  {output}");
-            } else {
-                println!("{output}");
-            }
+            // A range header starts a new record even after a file without LF.
+            output.push_str(if section { "\n" } else { ending });
+            print!("{output}");
         }
     }
 }
@@ -148,25 +170,30 @@ impl Batch {
     /// stdout so a failed read can't masquerade as a complete set of excerpts.
     fn select(&mut self, path: &str, content: &str, remaining: &mut usize) -> anyhow::Result<()> {
         // Index line ends once, even for many disjoint windows of one file.
-        let mut offsets = vec![0];
-        offsets.extend(content.match_indices('\n').map(|(i, _)| i + 1));
-        if !content.is_empty() && !content.ends_with('\n') {
-            offsets.push(content.len());
-        }
+        let offsets = wit_contracts::lines::offsets(content.as_bytes());
         let total = offsets.len() - 1;
-        for &index in &self.files[path] {
+        let indices = &self.files[path];
+        let requests: Vec<_> = indices
+            .iter()
+            .map(|&i| (self.excerpts[i].first, self.excerpts[i].last))
+            .collect();
+        use wit_contracts::lines::BatchError;
+        let (intervals, left) = wit_contracts::lines::batch(total, &requests, *remaining).map_err(
+            |error| match error {
+                BatchError::Address(i) => anyhow::anyhow!(
+                    "{path} has {total} lines, range starts at {}",
+                    requests[i].0
+                ),
+                BatchError::Limit => anyhow::anyhow!(
+                    "cat --ranges exceeds WIT_CAT_MAX_LINES. Narrow the ranges or pass --full"
+                ),
+            },
+        )?;
+        *remaining = left;
+        for (&index, (start, stop)) in indices.iter().zip(intervals) {
             let excerpt = &mut self.excerpts[index];
-            let first = excerpt.first;
-            ensure!(
-                first <= total,
-                "{path} has {total} lines, range starts at {first}"
-            );
-            excerpt.last = excerpt.last.min(total);
-            let count = excerpt.last - first + 1;
-            *remaining = remaining.checked_sub(count).context(
-                "cat --ranges exceeds WIT_CAT_MAX_LINES. Narrow the ranges or pass --full",
-            )?;
-            excerpt.text = content[offsets[first - 1]..offsets[excerpt.last]].to_owned();
+            excerpt.last = stop;
+            excerpt.text = content[offsets[start]..offsets[stop]].to_owned();
         }
         Ok(())
     }
@@ -189,7 +216,10 @@ impl Batch {
             if i > 0 && !group.iter().all(|path| snap.entry(path).is_some()) {
                 snap = backend.open_paths(&self.repo, Some(&commit), group).await?;
                 ensure!(
-                    snap.provenance().commit_sha == commit,
+                    wit_contracts::refs::same_commit(
+                        snap.provenance().commit_sha.as_bytes(),
+                        commit.as_bytes()
+                    ),
                     "commit changed during cat --ranges, expected {commit}"
                 );
             }
@@ -235,7 +265,7 @@ impl Batch {
         }
         for excerpt in self.excerpts {
             println!("{}:{}-{}", excerpt.path, excerpt.first, excerpt.last);
-            format.print(excerpt.first, excerpt.text.lines());
+            format.print(excerpt.first, &excerpt.text, true);
         }
         Ok(())
     }
