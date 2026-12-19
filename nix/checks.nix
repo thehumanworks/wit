@@ -36,8 +36,7 @@ in
           source [
             ../.githooks
             ../.github/verification-ruleset.json
-            ../.github/workflows/ci.yml
-            ../.github/workflows/release.yml
+            ../.github/workflows
             ../scripts/lean-inputs.json
             ../scripts/install-hooks.sh
             ../scripts/verify.py

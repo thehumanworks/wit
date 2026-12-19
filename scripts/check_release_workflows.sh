@@ -59,12 +59,6 @@ assert_contains "$release_workflow" 'runner: ubuntu-latest' \
   "release workflow must build Linux artifacts on an Ubuntu runner"
 assert_contains "$release_workflow" 'runner: macos-15' \
   "release workflow must build macOS artifacts on a macOS runner"
-# GitHub retired the macos-14 image (2026-11); jobs that ask for it are
-# cancelled at once with no runner, which silently drops the macOS archives.
-for workflow in .github/workflows/*.yml; do
-  assert_not_contains "$workflow" 'macos-14' \
-    "$workflow must not use the retired macos-14 runner image"
-done
 assert_contains "$release_workflow" 'runner: windows-latest' \
   "release workflow must build Windows artifacts on a Windows runner"
 assert_contains "$release_workflow" 'mcp_bin: wit-mcp' \

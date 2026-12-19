@@ -36,7 +36,9 @@ selection and hook tests always run. The following are common examples.
 | Change | Additional checks |
 | --- | --- |
 | Wit command implementation | Verus, formatting, clippy, workspace tests and the search guard |
-| Standalone `wits` client | Verus, formatting, clippy, client and contract tests |
+| Standalone `wits` client, binary or test fixtures | Verus, formatting, clippy, client and contract tests |
+| Shared `wits` result types or formatter | Verus and the Rust workspace checks, including the `wit search` consumer |
+| QuickJS worker | Rust checks, Verus, TypeScript contracts and release containment. CI also builds the worker for six platforms |
 | Modeled cache code or CLI defaults | Lean constants and theorem checks, plus tests for the affected component |
 | Cache Worker | Lean, Worker tests and deployment checks |
 | Snapshot crate or shared contracts | Rust checks, Verus, Wasm, docs smoke, URL API and SDK tests |
@@ -60,14 +62,22 @@ The CI workflow checks the proposed merge tree against the base SHA for
 pull requests and merge queues. It uses the previous SHA for pushes to
 `main`. A missing baseline, a manual run or a push to `verify/**` selects
 the full suite. The stable `Required verification` check examines the results
-of all selected jobs, including the Nix and native platform matrices. A
+of all selected jobs, including the Nix, QuickJS and native platform matrices. A
 missing, cancelled, skipped or failed required job blocks success.
 
 A local hook alone can be bypassed. Require `Required verification` from
 GitHub Actions on `main` using the [repository ruleset](../.github/verification-ruleset.json).
 The JSON records the intended settings. GitHub enforces the rule when a
-repository administrator activates it. For a direct fast-forward,
-push the candidate first to `verify/<name>` and wait for that exact commit
+repository administrator activates it. On a repository without an equivalent
+rule, an administrator can apply it once and inspect the effective rules
+using the GitHub CLI.
+
+```bash
+gh api --method POST repos/{owner}/{repo}/rulesets --input .github/verification-ruleset.json
+gh api repos/{owner}/{repo}/rules/branches/main
+```
+
+For a direct fast-forward, push the candidate first to `verify/<name>` and wait for that exact commit
 to pass. A pull request can use its normal merge checks.
 
 Auto-tagging waits for a verified push to `main`. The generated version

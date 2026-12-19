@@ -19,7 +19,14 @@ class Selection(unittest.TestCase):
         for path in ("README.md", "AGENTS.md", "scripts/check_cli_help.sh"):
             self.assertEqual(verify.select([path]), ["policy", "help"])
 
-        self.assertEqual(verify.select(["crates/wits/src/client.rs"]), ["policy", "verus", "wits"])
+        for path in (
+            "crates/wits/src/client.rs",
+            "crates/wits/src/bin/main.rs",
+            "crates/wits/tests/integration.rs",
+        ):
+            self.assertEqual(verify.select([path]), ["policy", "verus", "wits"])
+        for path in ("crates/wits/src/lib.rs", "crates/wits/src/types.rs"):
+            self.assertEqual(verify.select([path]), ["policy", "verus", "rust"])
         for name in [
             "formal/Wit/Basic.lean",
             "sdk/python/tests/example.py",
@@ -54,6 +61,7 @@ class Selection(unittest.TestCase):
             "Cargo.lock",
             "crates/wits/Cargo.toml",
             "tools/new.rs",
+            "crates/wits/src/new.rs",
             "flake.lock",
             ".githooks/pre-commit",
             "scripts/verify.py",
@@ -72,6 +80,30 @@ class Selection(unittest.TestCase):
     def test_paths_are_nul_delimited_and_suites_are_deduplicated(self):
         paths = verify.decode(b"docs/a\nb.md\0formal/a b.lean\0formal/c.lean\0sdk/python/x.py\0")
         self.assertEqual(verify.select(paths), ["policy", "lean", "python"])
+
+    def test_no_workflow_uses_the_retired_macos_runner(self):
+        # This covers every workflow, even when packaging is irrelevant.
+        for workflow in Path(".github/workflows").glob("*.y*ml"):
+            self.assertNotIn("macos-14", workflow.read_text(), str(workflow))
+
+    def test_worker_release_builds_and_containment_are_required(self):
+        worker = Path(".github/workflows/quickjs-spike.yml").read_text()
+        ci = Path(".github/workflows/ci.yml").read_text()
+        self.assertIn("  workflow_call:", worker)
+        self.assertIn("uses: ./.github/workflows/quickjs-spike.yml", ci)
+        for command in verify.CHECKS["quickjs"]:
+            self.assertIn(" ".join(command), worker)
+        for path in (
+            "crates/wit-quickjs-spike/src/lib.rs",
+            "Cargo.lock",
+            ".github/workflows/quickjs-spike.yml",
+        ):
+            plan = verify.ci_plan(verify.select([path]))
+            self.assertIn("quickjs-platforms", plan["required"])
+            self.assertNotIn("quickjs", plan["checks"])
+        self.assertNotIn(
+            "quickjs-platforms", verify.ci_plan(verify.select(["sdk/python/test.py"]))["required"]
+        )
 
     def test_github_requires_the_same_status_for_source_and_version_commits(self):
         rules = json.loads(Path(".github/verification-ruleset.json").read_text())

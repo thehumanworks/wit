@@ -34,7 +34,10 @@ CHECKS = {
     "cache": [script("cache_worker")],
     "release": [script("release_workflows")],
     "deploy": [script("url_api_deploy_workflow")],
-    "quickjs": [script("quickjs_spike")],
+    "quickjs": [
+        script("quickjs_spike"),
+        ("cargo", "test", "--locked", "--release", "-p", "wit-quickjs-spike", "--test", "containment"),
+    ],
     "types": [script("codemode_types")],
     "benchmark": [script("codemode_benchmark")],
     "python": [(sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests")],
@@ -83,9 +86,13 @@ RULES = {
         ".github/workflows/cache-worker-deploy.yml",
         "scripts/check_cache_worker.sh",
     ),
-    "wits": ("crates/wits/",),
+    # Only the grep.app client, its binary and fixtures are independent.
+    # wit search uses the result types and formatter from the wits library.
+    "wits": ("crates/wits/src/client.rs", "crates/wits/src/bin/", "crates/wits/tests/"),
     "rust": (
         "crates/test_cache.rs",
+        "crates/wits/src/lib.rs",
+        "crates/wits/src/types.rs",
         "crates/wit/",
         "crates/wit-quickjs-spike/",
         "crates/wit-snapshot/",
@@ -213,18 +220,20 @@ def decode(raw):
 
 
 def ci_plan(checks):
-    # Native platform coverage is additive. The reusable Nix workflow includes
-    # fmt, flake validation and actual builds, so omit the local eval-only step.
+    # The reusable workflows include their local checks. Run each once,
+    # then require the result of the entire platform matrix.
     required = ["checks"]
     if {"rust", "nix"} & set(checks):
         required.append("nix")
+    if "quickjs" in checks:
+        required.append("quickjs-platforms")
     if "rust" in checks:
         required.extend(["cancellation-platforms", "mcp-behavior-platforms"])
     if "rust" in checks or "release" in checks:
         required.append("release-targets")
     if "wasm" in checks:
         required.append("wit-snapshot-wasm")
-    return {"checks": [c for c in checks if c != "nix"], "required": required}
+    return {"checks": [c for c in checks if c not in {"nix", "quickjs"}], "required": required}
 
 
 def require_success(needs):

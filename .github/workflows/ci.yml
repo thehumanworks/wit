@@ -72,12 +72,25 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.selection).required, 'nix')
     uses: ./.github/workflows/nix.yml
 
+  quickjs-platforms:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selection).required, 'quickjs-platforms')
+    uses: ./.github/workflows/quickjs-spike.yml
+
   # This stable check is the branch protection target. It runs even when
   # planning fails or a required job is cancelled or skipped.
   verification:
     name: Required verification
     if: always()
-    needs: [plan, checks, nix, wit-snapshot-wasm, cancellation-platforms, mcp-behavior-platforms, release-targets]
+    needs:
+      - plan
+      - checks
+      - nix
+      - quickjs-platforms
+      - wit-snapshot-wasm
+      - cancellation-platforms
+      - mcp-behavior-platforms
+      - release-targets
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

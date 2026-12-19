@@ -1,14 +1,7 @@
 name: QuickJS feasibility gate
 
 on:
-  pull_request:
-    paths:
-      - ".github/workflows/quickjs-spike.yml"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - "crates/wit-quickjs-spike/**"
-      - "docs/adr/0003-child-process-quickjs-feasibility.md"
-      - "scripts/check_quickjs_spike.sh"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
