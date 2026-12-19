@@ -4,6 +4,9 @@
 //! the path index in RAM. Blobs are fetched on demand (and optionally cached
 //! under a hard memory budget). No files are written to disk.
 
+#[cfg(feature = "http")]
+mod files;
+
 use crate::{
     DirEntry, EntryKind, FileContent, RepoSnapshot, SnapshotBackend, SnapshotError,
     SnapshotProvenance, SnapshotResult, TreeEntry, TreeView, normalize_repo_path, split_owner_repo,
@@ -45,6 +48,20 @@ pub trait GitHubHttpClient: Send + Sync {
         &self,
         path: &str,
     ) -> impl std::future::Future<Output = SnapshotResult<(u16, String)>> + Send;
+
+    /// Optional native acceleration. A miss always leaves the authoritative
+    /// per-blob REST path available. Fixture and wasm clients need only get_json.
+    #[cfg(feature = "http")]
+    fn file_batch(
+        &self,
+        _repo: &str,
+        _reference: &str,
+        _paths: &[String],
+        _include_text: bool,
+        _limit: usize,
+    ) -> impl std::future::Future<Output = Option<serde_json::Value>> + Send {
+        std::future::ready(None)
+    }
 }
 
 /// Production client backed by reqwest against `https://api.github.com`.
@@ -61,6 +78,7 @@ impl ReqwestGitHubClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> SnapshotResult<Self> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30))
             .user_agent("wit-snapshot/0.1 (+https://github.com/thehumanworks/wit)")
             .build()
             .map_err(|err| SnapshotError::Other(format!("failed to build HTTP client: {err}")))?;
@@ -82,6 +100,27 @@ impl ReqwestGitHubClient {
 
 #[cfg(feature = "http")]
 impl GitHubHttpClient for ReqwestGitHubClient {
+    async fn file_batch(
+        &self,
+        repo: &str,
+        reference: &str,
+        paths: &[String],
+        include_text: bool,
+        limit: usize,
+    ) -> Option<serde_json::Value> {
+        if self.base_url != "https://api.github.com" {
+            return None;
+        }
+        let token = self.token.as_deref()?;
+        let (owner, name) = split_owner_repo(repo).ok()?;
+        self.fetch_files(
+            token,
+            files::request(owner, name, reference, paths, include_text),
+            limit,
+        )
+        .await
+    }
+
     async fn get_json(&self, path: &str) -> SnapshotResult<(u16, String)> {
         let url = if path.starts_with("http://") || path.starts_with("https://") {
             path.to_string()
@@ -438,10 +477,27 @@ where
         let tree_sha = commit.commit.tree.sha.clone();
         let commit_sha = commit.sha;
 
+        self.open_tree(owner_repo, requested, commit_sha, tree_sha, None)
+            .await
+    }
+}
+
+impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
+    async fn open_tree(
+        &self,
+        owner_repo: String,
+        requested: String,
+        commit_sha: String,
+        tree_sha: String,
+        subtree: Option<(&str, &str)>,
+    ) -> SnapshotResult<MemorySnapshot<C>> {
+        // A scoped read keeps the root tree in provenance while downloading
+        // just the requested subtree. Restore repository-relative paths.
+        let (prefix, index_sha) = subtree.unwrap_or(("", &tree_sha));
         let (status, tree_body) = self
             .client
             .get_json(&format!(
-                "/repos/{owner_repo}/git/trees/{tree_sha}?recursive=1"
+                "/repos/{owner_repo}/git/trees/{index_sha}?recursive=1"
             ))
             .await?;
         if status != 200 {
@@ -463,10 +519,23 @@ where
         }
 
         let mut nodes = BTreeMap::new();
+        if !prefix.is_empty() {
+            nodes.insert(
+                prefix.to_owned(),
+                TreeNode {
+                    kind: EntryKind::Dir,
+                    sha: index_sha.to_owned(),
+                    size: None,
+                },
+            );
+        }
         for entry in tree.tree {
-            let path = normalize_repo_path(&entry.path);
+            let mut path = normalize_repo_path(&entry.path);
             if path.is_empty() {
                 continue;
+            }
+            if !prefix.is_empty() {
+                path = format!("{prefix}/{path}");
             }
             let kind = match entry.type_.as_str() {
                 "blob" => EntryKind::File,

@@ -1,0 +1,188 @@
+# Is Wit worth using for agent navigation?
+
+**Yes for finding and reading related code across files.** Start with the CLI.
+A single named-definition lookup gives an agent source it can cite. A scoped
+directory read can succeed when the repository tree itself is too large for
+GitHub to return. For one known file and a simple filter, `gh api` with a
+local pipeline is competitive. A warm clone is still useful for repeated
+wide scans, building and running tests.
+
+The evaluation covered public GitHub.com repositories, authenticated access
+and the native CLI in memory mode. It did not measure MCP, the hosted service,
+private repositories, or unauthenticated latency.
+
+## What a model actually did
+
+Six independent GPT‑6.2 Sol agents tried two tasks, one fresh agent per tool
+and task. Three of the same agents then tried Linux using their assigned
+tool. They received a pinned commit, a question, a tool restriction and no
+solution commands. They could use local shell filters. Wit agents set
+`WIT_SNAPSHOT_BACKEND=memory`. No checkout or local repository source was
+allowed. The baseline binary came from `02a97420`. Agent trials used debug
+builds during development. The separate replay below uses release binaries.
+
+| Task | Tool | Repository commands | Evidence tokens | Help tokens | Outcome |
+|---|---|---:|---:|---:|---|
+| Requests | gh | 3 | 618 | 0 | Correct |
+| | Original Wit | 1 | 1,188 | 1,436 | Correct, 26 extra lines |
+| | Patched Wit | 1 | 493 | 503 | Correct, exact ranges |
+| Click | gh | 2 | 665 | 0 | Correct within 750 tokens |
+| | Original Wit | 3 | 1,052 | 685 | Correct after a retry, over budget |
+| | Patched Wit | 1 | 632 | 920 | Correct within 750 tokens |
+| Linux | gh | 2 | 334 | 0 | Correct |
+| | Original Wit | 1 | 46 | 0 | Failed on truncated tree |
+| | Patched Wit | 2 | 419 | 528 | Correct |
+
+These are the agents' reported shell output counts, including any diagnostics,
+timing or version text returned alongside evidence. They exclude prompts,
+generated commands and model reasoning. Separate help counts matter. The
+agents already knew gh, while the Requests agents using Wit were told to
+read help. **With help included, gh returned fewer tokens in each successful
+comparison.** A short worked example in an agent's tools guide is worth more
+than asking it to load the entire manual each time.
+
+- **Requests** began at [src/requests](https://github.com/psf/requests/tree/76dfda3dbbe33933fa68700320ad889a3b97aa6a/src/requests).
+  The agents had to retrieve two complete definitions, cite ranges and explain
+  redirects and missing credentials. All found `sessions.py:154-184` and
+  `utils.py:1070-1084`. The original agent used `rg -A 35` (7.82 s). The
+  patched agent used `ast symbols --source` (1.09 s). The gh agent listed
+  the directory and correctly guessed two files, reading them in parallel.
+- **Click** supplied two files and required complete evidence in at most 750
+  output tokens, excluding help. The original agent's awk filter stopped at
+  `return decorator` in a docstring. It read the file again. The patched
+  agent took 0.77 s and retrieved [make_pass_decorator](https://github.com/pallets/click/blob/656c391b60c93f2cb052967f7e9c66a8d678900d/src/click/decorators.py#L47-L93)
+  and [find_object and ensure_object](https://github.com/pallets/click/blob/656c391b60c93f2cb052967f7e9c66a8d678900d/src/click/core.py#L755-L774).
+  All three correctly explained nearest-parent lookup, assignment on the
+  current context, and the failure path.
+- **Linux** asked for the kernel crate description and every Rust path under
+  [rust/kernel/sync](https://github.com/torvalds/linux/tree/01501348095533e86c662735e2b45e32950f77a6/rust/kernel/sync)
+  in two remote commands. Original Wit requested the entire repository tree
+  even for a subtree and failed in 5.28 s. Patched Wit used `cat -n --lines 1-20`
+  and `rg --files -g '*.rs'` in 0.96 s combined. The gh agent wrote a GraphQL
+  query and a recursive tree request in 1.27 s combined. Both returned all
+  21 paths. [large.sh](large.sh) verifies the paths and header independently.
+
+The sample is too small to infer a general accuracy rate. The improvement in these
+trials was **three of three tasks meeting the evidence requirements, up from
+one of three with the original tool**. The gh agents also met all three.
+The tasks favor definition lookup and include a known stress case for trees.
+
+## A separate Go task with short usage notes
+
+Three fresh GPT‑6.2 Sol agents tried [Cobra](https://github.com/spf13/cobra/blob/27be41434d8149d6d08273b751ec070ad9bf6479/command.go#L757-L817)
+on release binaries. The two Wit agents got version-appropriate examples.
+The gh agent needed no primer. No one called help. All retrieved both
+complete methods (`Find` 757–779 and `findNext` 798–817), distinguished
+an exact alias from an ambiguous prefix and explained the root-only
+legacy validation rule. Their follow-up reads differed.
+
+| Tool | Remote commands | Output tokens | Sum of reported command times |
+|---|---:|---:|---:|
+| gh | 2 | 444 | 0.51 s |
+| Original Wit | 3 | 908 | 4.33 s |
+| Patched Wit | 2 | 639 | 1.48 s |
+
+This comparison excludes the usage notes and a 21-token local binary check
+by the original agent. The patched agent retrieved four helpers while the
+gh agent looked up only `legacyArgs`. Compact syntax did not prevent that
+extra read. This is a good example of when a short awk pipeline on a known
+file can win. It is separate from the controlled timing table.
+
+The patched agent received this 72-token usage note (o200k_base).
+
+```text
+Set WIT_SNAPSHOT_BACKEND=memory. Use wit ast symbols --source --name '^(foo|bar)$' owner/repo src for definitions, wit rg --files -g '*.rs' owner/repo for paths, wit rg --heading -C 2 PATTERN owner/repo src for references. Reuse --ref SHA from stderr.
+```
+
+## Controlled replays
+
+Each cell gives **command plus output tokens / median milliseconds**.
+The total weights each task once and adds its median. [Raw measurements](results.json)
+include all seven runs for each tool and task.
+
+| Task | gh | Original Wit | Patched Wit |
+|---|---:|---:|---:|
+| Requests | 693 / 867 | 1,317 / 7,371 | 503 / 1,060 |
+| Click | 723 / 603 | 1,917 / 1,701 | 658 / 449 |
+| Chi | 422 / 358 | 585 / 1,333 | 445 / 392 |
+| ripgrep | 283 / 1,226 | 211 / 2,624 | 211 / 788 |
+| **Sum** | **2,121 / 3,054** | **4,030 / 13,029** | **1,817 / 2,689** |
+
+| Token cost per four tasks | gh | Original Wit | Patched Wit |
+|---|---:|---:|---:|
+| Commands | 619 | 227 | 215 |
+| stdout and stderr | 1,502 | 3,803 | 1,602 |
+
+On these tasks the patch cut combined tokens by **55%** and summed median
+time by **79%** versus the original. Against gh, the corresponding reductions
+were **14%** and **12%**. The largest speed advantage over gh came from
+searching across an unfamiliar directory in ripgrep. The Requests and Chi
+pipelines were faster with gh. On Chi the pipeline was also cheaper.
+
+The crossover depends on how the agent uses the tool. In this mix Wit
+saved 404 command tokens over gh while returning 100 more output tokens.
+A 528-token first help call costs more than that net saving of 304 tokens.
+An agent that already knows gh benefits sooner if it has a short Wit usage
+example available. An agent with reusable gh scripts may see little benefit.
+A workflow that pays only for stdout and stderr would favor gh here.
+
+Counts use `js-tiktoken` with `o200k_base` on the actual command strings
+and stdout and stderr separately. This is a reproducible proxy for context
+cost. It excludes help, setup, tool envelopes, prompts, model reasoning and
+answer generation. The run used GH CLI 2.46.0, Node 24, Rust 1.100.1 and
+release builds on Linux x86-64. A subsequent fix holds the disk branch
+lock while reading. The replay uses only the memory backend.
+
+[run.cjs](run.cjs) times fresh processes against pinned public sources. It
+rotates tool order, checks the commit and verifies an empty Wit cache after
+each run. The Python cases compare every required line to independent raw
+file reads. The Go case checks each match and context line. The Rust case
+asserts all five paths, line numbers and signatures. A failed or incomplete
+run aborts the benchmark. The GitHub proxy and upstream caches may be warm.
+Network timings are observations from one Linux host, not service guarantees.
+
+| Workload | gh pipeline | Original Wit | Patched Wit |
+|---|---|---|---|
+| Requests | Directory listing, then the two correct files in parallel with Python AST extraction | `rg -A 35` across the directory | `ast symbols --source` across the directory |
+| Click | Same parallel AST pipeline on supplied paths | `rg -A 46` on both paths | `ast symbols --source` on both paths |
+| Chi | Raw `mux.go` piped to `rg -n -C 3` | `rg -C 3` | Same with `--heading` |
+| ripgrep | List Rust files in a directory, then four parallel workers with GNU grep | `rg -t rust` | Same command, batched transport |
+
+The replay measures a practiced workflow. It uses different commands from
+the unscripted agent trials. In particular, the original Click query gets a
+known sufficient context window and gh gets the exact Requests filenames
+after listing. Wit scans that directory for all matching definitions.
+The gh Python pipeline emits the same compact source format as Wit.
+For Chi and ripgrep, gh does not echo the pinned commit. Wit reports
+provenance on stderr and pays for it in the output counts.
+
+## Reproduce
+
+Use a Git checkout containing the baseline, Rust with Cargo, a signed-in
+GitHub CLI, Node 22+, Python 3, Bash, ripgrep, GNU grep, jq and xargs.
+This runs live GitHub reads and consumes API quota. Only the benchmark
+builds need a local source tree. None of the target repositories are cloned.
+
+```bash
+set -e
+work=$(mktemp -d)
+mkdir "$work/base"
+git archive 02a97420 | tar -x -C "$work/base"
+export CARGO_TARGET_DIR="$work/build"
+cargo build --release --locked --manifest-path "$work/base/Cargo.toml" -p wit --bin wit
+cp "$work/build/release/wit" "$work/before"
+cargo build --release --locked -p wit --bin wit
+export WIT_BEFORE="$work/before" WIT_AFTER="$work/build/release/wit"
+npm install --prefix "$work" --ignore-scripts --no-audit --no-fund js-tiktoken@1.0.21
+NODE_PATH="$work/node_modules" node benchmarks/navigation/run.cjs 7
+bash benchmarks/navigation/large.sh
+```
+
+## What to pursue next
+
+Keep the small set of familiar commands. Prioritize scoped reads and compact
+evidence over adding more command families. Measure a held-out set of
+unfamiliar repositories and include discovery help, generated commands,
+network bytes and API quotas before deciding to change the default backend.
+The public-only memory mode still transfers whole selected files and loses
+its index when the command exits. These costs matter for repeated searches.

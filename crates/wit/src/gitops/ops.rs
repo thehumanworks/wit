@@ -4,7 +4,7 @@ use anyhow::Context;
 use fs2::FileExt;
 use gix::{Repository, bstr::ByteSlice};
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use grep_regex::RegexMatcherBuilder;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use ptree::{TreeBuilder, print_tree};
 use serde::{Deserialize, Serialize};
@@ -1349,17 +1349,29 @@ impl GrepOptions {
         self
     }
 
-    /// Whether `path` passes the path and glob filters.
+    /// Compile a path selector once per scan, before fetching blobs.
+    pub fn selector(&self) -> anyhow::Result<impl Fn(&str) -> bool + '_> {
+        let glob = path_glob(self.glob.as_deref())?;
+        Ok(move |path: &str| {
+            (self.paths.is_empty()
+                || self
+                    .paths
+                    .iter()
+                    .any(|prefix| path_under_prefix(path, prefix)))
+                && glob(path)
+        })
+    }
+
     pub fn selects(&self, path: &str) -> bool {
-        (self.paths.is_empty()
-            || self
-                .paths
-                .iter()
-                .any(|prefix| path_under_prefix(path, prefix)))
-            && self
-                .glob
-                .as_ref()
-                .is_none_or(|glob| matches_glob(path, glob))
+        self.selector().is_ok_and(|select| select(path))
+    }
+
+    pub(crate) fn matcher(&self, pattern: &str) -> anyhow::Result<RegexMatcher> {
+        Ok(RegexMatcherBuilder::new()
+            .case_insensitive(self.ignore_case)
+            .case_smart(self.smart_case)
+            .word(self.word_regexp)
+            .build(pattern)?)
     }
 
     pub fn ignore_case(mut self, yes: bool) -> Self {
@@ -1453,18 +1465,19 @@ pub fn search_blob_bytes(
     opts: &GrepOptions,
     remaining: usize,
 ) -> anyhow::Result<Vec<GrepMatch>> {
-    if remaining == 0 {
-        return Ok(Vec::new());
-    }
-    if data.contains(&0) {
-        return Ok(Vec::new());
-    }
-    let matcher = RegexMatcherBuilder::new()
-        .case_insensitive(opts.ignore_case)
-        .case_smart(opts.smart_case)
-        .word(opts.word_regexp)
-        .build(pattern)?;
+    search_with_matcher(path, data, &opts.matcher(pattern)?, opts, remaining)
+}
 
+pub(crate) fn search_with_matcher(
+    path: &str,
+    data: &[u8],
+    matcher: &RegexMatcher,
+    opts: &GrepOptions,
+    remaining: usize,
+) -> anyhow::Result<Vec<GrepMatch>> {
+    if remaining == 0 || data.contains(&0) {
+        return Ok(Vec::new());
+    }
     let mut file_match_list: Vec<GrepMatch> = Vec::new();
     let mut searcher_builder = SearcherBuilder::new();
     searcher_builder.line_number(true);
@@ -1474,7 +1487,7 @@ pub fn search_blob_bytes(
         searcher_builder.after_context(opts.after_context);
     }
     searcher_builder.build().search_slice(
-        &matcher,
+        matcher,
         data,
         MatchCollector {
             path,
@@ -1552,6 +1565,29 @@ pub async fn cache_github_ref(
     requested: Option<&str>,
     mode: CacheAcquisitionMode,
 ) -> anyhow::Result<(Repository, ReadProvenance)> {
+    let (read, provenance) = open_github_ref(owner_repo, requested, mode).await?;
+    Ok((read.repository, provenance))
+}
+
+/// Keep a replaceable branch directory stable until the CLI has finished
+/// reading objects. Immutable commit caches need no read lock.
+pub struct CachedRead {
+    repository: Repository,
+    _branch_lock: Option<CacheLock>,
+}
+
+impl std::ops::Deref for CachedRead {
+    type Target = Repository;
+    fn deref(&self) -> &Repository {
+        &self.repository
+    }
+}
+
+pub async fn open_github_ref(
+    owner_repo: &str,
+    requested: Option<&str>,
+    mode: CacheAcquisitionMode,
+) -> anyhow::Result<(CachedRead, ReadProvenance)> {
     split_owner_repo(owner_repo)?;
     wit_snapshot::auth::hostname()?;
     let remote_url = github_remote_url(owner_repo);
@@ -1559,13 +1595,8 @@ pub async fn cache_github_ref(
     let target = resolve_ref_target(owner_repo, &remote_url, &cache_dir, requested)?;
     match target {
         RefTarget::Branch(selection) => {
-            let repository = cache_github_repo_from_remote(
-                owner_repo,
-                &remote_url,
-                &cache_dir,
-                selection,
-                mode,
-            )?;
+            let repository =
+                locked_branch_read(owner_repo, &remote_url, &cache_dir, selection, mode)?;
             let provenance = branch_read_provenance(owner_repo, &repository)?;
             Ok((repository, provenance))
         }
@@ -1577,7 +1608,10 @@ pub async fn cache_github_ref(
             let repository =
                 pinned_commit_repo(owner_repo, &remote_url, &cache_dir, &commit_sha, &fetch_ref)?;
             Ok((
-                repository,
+                CachedRead {
+                    repository,
+                    _branch_lock: None,
+                },
                 ReadProvenance {
                     repo: owner_repo.to_string(),
                     resolved_ref: display_ref,
@@ -2081,10 +2115,24 @@ fn cache_github_repo_from_remote(
     branch: CacheBranchSelection,
     mode: CacheAcquisitionMode,
 ) -> anyhow::Result<Repository> {
+    Ok(locked_branch_read(owner_repo, remote_url, cache_dir, branch, mode)?.repository)
+}
+
+fn locked_branch_read(
+    owner_repo: &str,
+    remote_url: &str,
+    cache_dir: &Path,
+    branch: CacheBranchSelection,
+    mode: CacheAcquisitionMode,
+) -> anyhow::Result<CachedRead> {
     remove_legacy_repo_cache_if_present(cache_dir, owner_repo)?;
     let resolved = cache_target_for_cache(owner_repo, remote_url, cache_dir, &branch, mode)?;
-    let _cache_lock = acquire_cache_lock(&resolved.target.lock_path(cache_dir))?;
-    cache_github_repo_target(&resolved, cache_dir, mode)
+    let lock = acquire_cache_lock(&resolved.target.lock_path(cache_dir))?;
+    let repository = cache_github_repo_target(&resolved, cache_dir, mode)?;
+    Ok(CachedRead {
+        repository,
+        _branch_lock: Some(lock),
+    })
 }
 
 fn cache_github_repo_target(
@@ -2628,56 +2676,31 @@ impl Sink for MatchCollector<'_> {
     }
 }
 
-/// Check if a path matches a glob pattern
-pub(crate) fn matches_glob(path: &str, pattern: &str) -> bool {
-    // Simple glob matching: support *, **, and ?
-    let pattern = pattern.trim();
-
-    // Handle negation
-    let (negated, pattern) = if let Some(stripped) = pattern.strip_prefix('!') {
-        (true, stripped)
-    } else {
-        (false, pattern)
-    };
-
-    let matched = if pattern.contains("**") {
-        // ** matches any path segments
-        let parts: Vec<&str> = pattern.split("**").collect();
-        if parts.len() == 2 {
-            let (prefix, suffix) = (
-                parts[0].trim_end_matches('/'),
-                parts[1].trim_start_matches('/'),
-            );
-            (prefix.is_empty() || path.starts_with(prefix))
-                && (suffix.is_empty() || path.ends_with(suffix) || simple_glob_match(path, suffix))
+/// Like rg, match slash-free globs against file names and path globs
+/// against the whole repository-relative path. A leading ! excludes.
+pub(crate) fn path_glob(pattern: Option<&str>) -> anyhow::Result<impl Fn(&str) -> bool + use<>> {
+    let pattern = pattern.unwrap_or("**").trim();
+    let negated = pattern.starts_with('!');
+    let pattern = pattern.strip_prefix('!').unwrap_or(pattern);
+    let basename = !pattern.contains('/');
+    let matcher = globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .context("invalid --glob")?
+        .compile_matcher();
+    Ok(move |path: &str| {
+        let value = if basename {
+            path.rsplit('/').next().unwrap_or(path)
         } else {
-            simple_glob_match(path, pattern)
-        }
-    } else {
-        simple_glob_match(path, pattern)
-    };
-
-    if negated { !matched } else { matched }
+            path
+        };
+        matcher.is_match(value) != negated
+    })
 }
 
-fn simple_glob_match(text: &str, pattern: &str) -> bool {
-    // Match *.ext style patterns against filename or full path
-    if pattern.starts_with("*.") {
-        let ext = &pattern[1..]; // includes the dot
-        text.ends_with(ext)
-    } else if pattern.contains('*') {
-        // Convert glob to regex-like matching
-        let regex_pattern = pattern
-            .replace('.', r"\.")
-            .replace('*', ".*")
-            .replace('?', ".");
-        regex::Regex::new(&format!("^{}$", regex_pattern))
-            .map(|re| re.is_match(text))
-            .unwrap_or(false)
-    } else {
-        // Exact match or path contains pattern
-        text == pattern || text.ends_with(&format!("/{}", pattern)) || text.contains(pattern)
-    }
+#[cfg(test)]
+fn matches_glob(path: &str, pattern: &str) -> bool {
+    path_glob(Some(pattern)).unwrap()(path)
 }
 
 /// Search a repository for a pattern with options
@@ -2691,13 +2714,8 @@ pub fn grep_repo_with_options(
     pattern: &str,
     opts: &GrepOptions,
 ) -> anyhow::Result<GrepResult> {
-    // Build the regex matcher with options
-    let matcher = RegexMatcherBuilder::new()
-        .case_insensitive(opts.ignore_case)
-        .case_smart(opts.smart_case)
-        .word(opts.word_regexp)
-        .build(pattern)?;
-
+    let matcher = opts.matcher(pattern)?;
+    let selects = opts.selector()?;
     let tree = repo.head_commit()?.tree()?;
     let ignore_matcher = IgnoreMatcher::new(&opts.ignore)?;
 
@@ -2718,17 +2736,12 @@ pub fn grep_repo_with_options(
         }
 
         // Apply path and glob filters if specified
-        if !opts.selects(&path) {
+        if !selects(&path) {
             continue;
         }
 
         let object = repo.find_object(entry.oid)?;
         let blob = object.into_blob();
-
-        // Skip binary files
-        if blob.data.find_byte(0).is_some() {
-            continue;
-        }
 
         let remaining = opts
             .max_count
@@ -2739,28 +2752,7 @@ pub fn grep_repo_with_options(
             break;
         }
 
-        let mut file_match_list: Vec<GrepMatch> = Vec::new();
-
-        let mut searcher_builder = SearcherBuilder::new();
-        searcher_builder.line_number(true);
-        searcher_builder.invert_match(opts.invert_match);
-
-        if opts.before_context > 0 || opts.after_context > 0 {
-            searcher_builder.before_context(opts.before_context);
-            searcher_builder.after_context(opts.after_context);
-        }
-
-        searcher_builder.build().search_slice(
-            &matcher,
-            &blob.data,
-            MatchCollector {
-                path: &path,
-                matches: &mut file_match_list,
-                max_count: remaining,
-                total_count: 0,
-            },
-        )?;
-
+        let file_match_list = search_with_matcher(&path, &blob.data, &matcher, opts, remaining)?;
         let match_count = file_match_list.iter().filter(|m| !m.is_context).count();
 
         if match_count > 0 {
@@ -2809,10 +2801,14 @@ pub fn path_under_prefix(path: &str, prefix: &str) -> bool {
 pub fn walk_text_blobs(
     repo: &gix::Repository,
     opts: &BlobWalkOptions,
-    mut visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
+    visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<()> {
+    walk_text_blobs_filtered(repo, opts, |_| true, visit)
+}
+
+/// File names and object IDs in lexical order, without reading content.
+pub fn sorted_blob_paths(repo: &gix::Repository) -> anyhow::Result<Vec<(String, gix::ObjectId)>> {
     let tree = repo.head_commit()?.tree()?;
-    let ignore_matcher = IgnoreMatcher::new(&opts.ignore)?;
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut recorder)?;
     let mut entries: Vec<(String, gix::ObjectId)> = recorder
@@ -2829,13 +2825,23 @@ pub fn walk_text_blobs(
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+    Ok(entries)
+}
+
+pub fn walk_text_blobs_filtered(
+    repo: &gix::Repository,
+    opts: &BlobWalkOptions,
+    accepts: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    let ignore_matcher = IgnoreMatcher::new(&opts.ignore)?;
+    let matches = path_glob(opts.glob.as_deref())?;
+    let entries = sorted_blob_paths(repo)?;
     for (path, oid) in entries {
-        if !path_under_prefix(&path, opts.path_prefix.as_deref().unwrap_or(""))
+        if !accepts(&path)
+            || !path_under_prefix(&path, opts.path_prefix.as_deref().unwrap_or(""))
             || ignore_matcher.is_ignored(&path)
-            || opts
-                .glob
-                .as_ref()
-                .is_some_and(|glob| !matches_glob(&path, glob))
+            || !matches(&path)
         {
             continue;
         }
@@ -2998,8 +3004,11 @@ pub fn ensure_search_paths_exist(repo: &gix::Repository, paths: &[String]) -> an
 /// "File not found" (or "Directory not found") with the closest real paths, so an agent
 /// can retry once instead of listing directories.
 pub fn not_found_message(repo: &gix::Repository, requested: &str, dirs: bool) -> String {
+    path_error(requested, dirs, suggest_repo_paths(repo, requested, dirs))
+}
+
+pub(crate) fn path_error(requested: &str, dirs: bool, suggestions: Vec<String>) -> String {
     let what = if dirs { "Directory" } else { "File" };
-    let suggestions = suggest_repo_paths(repo, requested, dirs);
     if suggestions.is_empty() {
         format!(
             "{what} not found: {requested}. Paths are relative to the repository root; list them with `wit tree` or find files with `wit rg -l PATTERN`."
@@ -3255,6 +3264,17 @@ pub fn build_tree_with_ignore(
     long: bool,
     ignore_patterns: &[String],
 ) -> anyhow::Result<()> {
+    print_tree(&collect_tree(repo, subdir, long, ignore_patterns)?)?;
+    Ok(())
+}
+
+/// Materialize the tree before writing to a potentially blocking stdout.
+pub fn collect_tree(
+    repo: &gix::Repository,
+    subdir: Option<&str>,
+    long: bool,
+    ignore_patterns: &[String],
+) -> anyhow::Result<ptree::item::StringItem> {
     let ignore_matcher = IgnoreMatcher::new(ignore_patterns)?;
     let tree = repo.head_commit()?.tree()?;
 
@@ -3360,8 +3380,7 @@ pub fn build_tree_with_ignore(
         current_stack.pop();
     }
 
-    print_tree(&builder.build())?;
-    Ok(())
+    Ok(builder.build())
 }
 
 /// A depth-limited view of a tree that would print more than `max_lines`
@@ -3384,15 +3403,29 @@ pub fn tree_overview(
     let tree = repo.head_commit()?.tree()?;
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut recorder)?;
-    let prefix = subdir
-        .map(|s| s.trim_matches('/'))
-        .filter(|s| !s.is_empty());
-    let mut paths: Vec<Vec<String>> = recorder
+    let paths = recorder
         .records
         .iter()
         .filter(|entry| entry.mode.is_blob())
         .filter_map(|entry| entry.filepath.to_str().ok())
-        .filter(|path| !ignore_matcher.is_ignored(path))
+        .filter(|path| !ignore_matcher.is_ignored(path));
+    Ok(tree_overview_from_paths(paths, subdir, max_lines))
+}
+
+/// Summarize already filtered paths without opening blobs on either backend.
+pub fn tree_overview_from_paths<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    subdir: Option<&str>,
+    max_lines: usize,
+) -> Option<TreeOverview> {
+    if max_lines == 0 {
+        return None;
+    }
+    let prefix = subdir
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty());
+    let mut paths: Vec<Vec<String>> = paths
+        .into_iter()
         .filter_map(|path| match prefix {
             Some(prefix) => path
                 .strip_prefix(prefix)
@@ -3404,7 +3437,7 @@ pub fn tree_overview(
         .collect();
     paths.sort();
     if tree_line_count(&paths, usize::MAX) <= max_lines {
-        return Ok(None);
+        return None;
     }
     let deepest = paths.iter().map(Vec::len).max().unwrap_or(1);
     let depth = (1..deepest)
@@ -3428,12 +3461,12 @@ pub fn tree_overview(
     render_overview(&root.children, &mut Vec::new(), &collapsed, "", &mut lines);
     let shown = lines.len() - 1;
     lines.truncate(max_lines + 1);
-    Ok(Some(TreeOverview {
+    Some(TreeOverview {
         text: lines.join("\n"),
         depth,
         files: paths.len(),
         clipped: shown > max_lines,
-    }))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4235,6 +4268,33 @@ mod tests {
     }
 
     #[test]
+    fn cli_read_guards_head_and_blobs_against_a_second_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = temp.path().join("cache");
+        let (remote, sha) = create_remote_with_default_branch(&temp, "trunk");
+        let read = locked_branch_read(
+            "owner/repo",
+            remote.to_str().unwrap(),
+            &cache_dir,
+            CacheBranchSelection::Default,
+            CacheAcquisitionMode::ForceInvalidate,
+        )
+        .unwrap();
+        let target = CacheTarget::new("owner/repo", "trunk").unwrap();
+        let path = target.lock_path(&cache_dir);
+        assert!(try_acquire_cache_lock(&path).unwrap().is_none());
+        assert_eq!(
+            branch_read_provenance("owner/repo", &read)
+                .unwrap()
+                .commit_sha,
+            sha
+        );
+        assert_eq!(read_file(&read, "README.md").unwrap(), "hello\n");
+        drop(read);
+        assert!(try_acquire_cache_lock(&path).unwrap().is_some());
+    }
+
+    #[test]
     fn cache_default_branch_stale_read_uses_marker_without_remote() {
         let temp = tempfile::tempdir().unwrap();
         let cache_dir = temp.path().join("cache");
@@ -4863,6 +4923,16 @@ mod tests {
     }
 
     // ==================== Glob Matching Tests ====================
+
+    #[test]
+    fn compiled_globs_distinguish_basename_and_path_boundaries() {
+        assert!(matches_glob("src/io/read.rs", "r?ad.rs"));
+        assert!(!matches_glob("src/io/read.rs", "src/*.rs"));
+        assert!(matches_glob("src/io/read.rs", "src/**/*.rs"));
+        assert!(!matches_glob("src2/io/read.rs", "src/**"));
+        assert!(!matches_glob("README.md.old", "README.md"));
+        assert!(path_glob(Some("[invalid")).is_err());
+    }
 
     #[test]
     fn test_glob_star_extension() {

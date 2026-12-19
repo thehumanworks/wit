@@ -1,19 +1,22 @@
 Search file contents (ripgrep-style). Use -l to find files, -g to filter by type
 
 Usage: wit rg [OPTIONS] <PATTERN> [REPO] [PATH]...
+       wit rg --files [OPTIONS] [REPO] [PATH]...
 
 Arguments:
-  <PATTERN>  Regex pattern to search for
+  [PATTERN]  Regex pattern to search for (omit with --files)
   [REPO]     Repository in "owner/repo" format (alternative to -r/--repo)
   [PATH]...  Files or directories to search, relative to the repository root (default: all)
 
 Options:
+      --files
+          List repository file paths without reading their contents
       --hostname <HOSTNAME>
           GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
-  -r, --repo <REPO>
-          Repository in "owner/repo" format
       --ignore <PATH|GLOB>
           Exclude files, directories, or glob patterns (repeatable)
+  -r, --repo <REPO>
+          Repository in "owner/repo" format
       --ref <REF>
           Branch, tag, or full commit SHA to search (default: the repository default branch) [aliases: --branch]
       --refresh-cache
@@ -44,19 +47,19 @@ Options:
           Show file sizes alongside file names (useful with -l)
   -t, --type <TYPE>
           Only search files of this type, like ripgrep: rust, go, py, js, ts, java, c, cpp, md, toml, yaml, json, sh, rb, kt, swift, cs, php
+  -n, --line-number
+          Show line numbers (already on)
+      --heading
+          Print the path once per file instead of on every result line
       --backend <disk|memory>
           Snapshot backend: disk (default; local bare-repo cache filled from the shared cloud pack cache, else a GitHub clone) or memory (GitHub API into RAM, no disk writes). Overrides WIT_SNAPSHOT_BACKEND
   -h, --help
           Print help
 
-The primary tool for locating code. Use -l to discover which files contain a pattern (cheaper than full matches). Use -g to restrict to file types. Combine -C for context around matches.
-
-Pass the repository as a positional `owner/repo` after the pattern, or with -r/--repo. If both are given they must match. Paths after the repository limit the search to those files or directories, like ripgrep.
+Paths restrict the search to files or directories. Use --files to list paths without reading file bodies or -l to list files containing a match. Line numbers are on by default.
 
 Examples:
-  wit rg 'impl Widget' ratatui/ratatui
-  wit rg -n 'fn render' ratatui/ratatui src/widgets src/lib.rs
+  wit rg --files -g '*.rs' owner/repo src
+  wit rg --heading -C 3 'fn render' owner/repo src tests
   wit rg -l 'struct.*Frame' -r ratatui/ratatui
-  wit rg -g '*.rs' -i 'todo' ratatui/ratatui
-  wit rg -C 3 'fn render' ratatui/ratatui
   wit rg 'Hello' octocat/Hello-World --backend memory

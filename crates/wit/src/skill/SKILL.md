@@ -13,10 +13,14 @@ description: >
 
 `wit` caches GitHub repos as shallow bare clones under `$TMPDIR/.wit/cache` (override with `WIT_CACHE_DIR`) and exposes Unix-style commands to explore them without a full clone.
 
+For public repositories without a clone, set `WIT_SNAPSHOT_BACKEND=memory` or pass `--backend memory`. Supply known paths together. Each invocation is independent. Pin later calls with `--ref SHA` from stderr.
+
+For named definitions, start with `wit ast symbols --source --name '^(foo|bar)$' owner/repo src/a.py src/b.py`. A directory also works. Cite the `path:start-end` headers. If the 64 KiB limit is reached, narrow the filter or use `cat --lines`. For references, use `wit rg --heading -C 2 PATTERN owner/repo src` to avoid repeating the path on each line.
+
 ## Typical Workflow
 
 1. Discover repos: `wit search`
-2. Orient yourself: `wit tree` or `wit ls`
+2. Orient yourself with `wit tree` or `wit ls`. For paths only, use `wit rg --files -g '*.rs' owner/repo src`. On large repos, pass a directory or file to avoid a truncated root tree when signed in to GitHub.com.
 3. Find code: `wit rg -n PATTERN owner/repo` (prints `path:line:text`; add paths to narrow it, like ripgrep: `wit rg -n PATTERN owner/repo src tests/x.rs`)
 4. Read the lines around a match with their line numbers: `wit cat -n --lines START-END owner/repo PATH` (cite the numbers it prints), or `wit sed -n 'START,ENDp'`, `wit head`, `wit tail`
 5. Read a whole file with `wit cat` only when you are sure you need all of it. `cat` prints at most 500 lines and then the next `wit sed` command; pass `--full` for the rest.
@@ -165,7 +169,7 @@ Columns include branch name, default marker, tip SHA, tip author/time, ahead, be
 
 ### cache (alias: c)
 
-Force-refresh a cached repo. Repos are auto-cached on first use by every other command.
+Force-refresh a disk cache. In memory mode this only reports a pin for use with `--ref SHA`. No files persist between commands.
 
 ```bash
 wit cache -r ratatui/ratatui

@@ -13,10 +13,30 @@ This slice adds a second backend:
 | Backend | Mechanism | Disk cache writes | Surfaces |
 |---------|-----------|-------------------|----------|
 | `disk` (default) | existing bare-repo cache | yes | all CLI reads; MCP open/list/read/search/context |
-| `memory` | GitHub REST trees/blobs into RAM | **none** | CLI `tree`/`ls`/`cat`/`rg`/`sed`/`head`/`tail`; `cache` pin/prefetch; `branches` via API; MCP `wit_open`/`wit_list`/`wit_read`/`wit_search_code`/`wit_context` |
+| `memory` | GitHub REST trees/blobs and native CLI GraphQL batches into RAM | **none** | CLI `tree`/`ls`/`cat`/`rg`/`ast`/`sed`/`head`/`tail`; `cache` pin/prefetch; `branches` via API; MCP `wit_open`/`wit_list`/`wit_read`/`wit_search_code`/`wit_context` |
 
 Shared contract: `wit_snapshot::{SnapshotBackend, RepoSnapshot}` with provenance
 (`repo`, resolved ref, `commit_sha`, `tree_sha`, backend label, cache state).
+
+## Scoped native CLI reads
+
+An authenticated GitHub.com CLI can resolve a public commit and fetch up to
+eight explicit files with `Commit.file`. `open_index` omits file text, so
+`rg --files` only needs metadata. For a single nested directory the CLI
+requests its recursive subtree and restores the path prefix. Its provenance
+keeps the original commit and root tree IDs. A scoped index guarantees
+coverage only for the requested paths.
+
+Memory scans apply glob, ignore, size and language filters before preparing
+batches of up to 32 files. A missing, truncated or mismatched batch item
+is fetched by its pinned blob ID over REST. The REST fallback runs at most
+four concurrent reads in deterministic path order. A failed read such as a
+rate limit aborts the search. Binary and oversized files are skipped.
+Anonymous and enterprise clients, WASM and MCP retain the REST snapshot
+contract. A CLI `cache` invocation prints a commit pin for subsequent
+`--ref` calls. Nothing persists between memory-mode CLI processes.
+
+See [agent navigation benchmarks](../benchmarks/navigation/README.md).
 
 ## Why full CLI WASM is still impossible
 

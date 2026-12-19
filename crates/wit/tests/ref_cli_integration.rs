@@ -296,8 +296,15 @@ fn wrong_paths_and_flag_shapes_get_actionable_answers() -> anyhow::Result<()> {
     assert!(stdout(&fits).contains("lines.txt"));
 
     let grep = wit_command(&fx, &["grep", "-rn", "line2", "owner/repo"]).output()?;
-    assert!(!grep.status.success());
-    assert!(String::from_utf8_lossy(&grep.stderr).contains("wit rg PATTERN"));
+    assert_eq!(stdout(&grep), "src/lines.txt:2:line2\n");
+    let grouped = run_wit(
+        &fx,
+        &["rg", "--heading", "-C", "1", "^line2$", "owner/repo"],
+    )?;
+    assert_eq!(
+        stdout(&grouped),
+        "src/lines.txt\n1-line1\n2:line2\n3-line3\n"
+    );
     Ok(())
 }
 

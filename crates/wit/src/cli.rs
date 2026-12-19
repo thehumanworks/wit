@@ -1,6 +1,5 @@
 use clap::{ArgAction, ArgGroup, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use colored::Colorize;
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -9,49 +8,41 @@ use wit::{
     ast::{self, AstLanguage, SymbolFilter},
     ensure_rustls_provider,
     gitops::ops::{
-        BlobWalkOptions, BranchMetadata, CacheAcquisitionMode, CacheBranchSelection, GrepOptions,
-        GrepResult, IgnoreMatcher, build_tree_with_ignore, cache_github_ref,
-        grep_repo_with_options, head_with_ignore, list_dir_with_ignore, list_remote_branches,
-        read_file, read_file_with_ignore, revalidate_github_repo, tail_with_ignore,
-        walk_text_blobs,
+        BlobWalkOptions, BranchMetadata, CacheAcquisitionMode, CacheBranchSelection, CachedRead,
+        GrepOptions, GrepResult, IgnoreMatcher, collect_tree, grep_repo_with_options,
+        head_with_ignore, list_dir_with_ignore, list_remote_branches, open_github_ref, read_file,
+        read_file_with_ignore, revalidate_github_repo, tail_with_ignore, walk_text_blobs_filtered,
     },
     search::{DEFAULT_GITHUB_REPO_LIMIT, MAX_GITHUB_REPOS},
     search_run, sed,
     snapshot::{
         CliSnapshotBackend, grep_memory_snapshot, head_from_text, list_remote_branches_api,
-        read_memory_text, tail_from_text, walk_memory_text_blobs,
+        read_memory_text, tail_from_text, walk_memory_text_blobs_filtered,
     },
 };
-use wit_snapshot::{
-    DirEntry, EntryKind, MemoryBackend, RepoSnapshot, SnapshotBackend, SnapshotProvenance,
-};
+use wit_snapshot::{DirEntry, EntryKind, MemoryBackend, RepoSnapshot, SnapshotProvenance};
 
 // `scripts/gen_formal_constants.mjs` extracts the claims in ROOT_AFTER_HELP and BACKEND_HELP
 // (default backend, disk read order, cloud cache defaults and disable values) and
 // `formal/Wit/CacheSource.lean` proves them against the code, so rewording a claimed sentence
 // means updating the generator; `crates/wit/tests/cli_help.rs` snapshots the rendered help.
-const ROOT_ABOUT: &str = "Explore GitHub repositories without cloning. Reads come from a local shallow bare-repo cache (the default disk backend) or from the GitHub API into RAM (--backend memory).";
+const ROOT_ABOUT: &str = "Read GitHub repositories. For public repos without cloning, set WIT_SNAPSHOT_BACKEND=memory. Default: shallow bare disk cache.";
 
-// The root help is the first thing an agent reads, so it opens with commands to copy.
-// The backend and cache details (ROOT_AFTER_HELP) are shown by `wit cache --help`.
 const ROOT_QUICKSTART: &str = "\
-Start here:
-  wit rg -n 'fn main' owner/repo                       search contents; prints path:line:text
-  wit cat -n --lines 80-140 owner/repo src/main.rs      read a line range with its line numbers
-  wit head -n 60 owner/repo/README.md                   read the start of a file
-  wit tree owner/repo src                               list files under a directory
-  wit cat owner/repo Cargo.toml                         print a whole file, only when you need all of it
+Examples:
+  wit ast symbols --source --name '^(foo|bar)$' owner/repo src   definitions with exact ranges
+  wit rg --files -g '*.py' owner/repo src                         list paths only
+  wit rg -n -C 2 --heading PATTERN owner/repo src tests           search with compact context
+  wit cat -n --lines 80-140 owner/repo/src/main.rs                cite numbered lines
 
-Search first, then read ranges: rg -n gives line numbers and cat -n --lines START-END reads around them with the same numbers, so cite the numbers you see. cat prints at most 500 lines unless you pass --full. sed, head, and tail work like their POSIX versions.
-
-Pass the repository as owner/repo, -r owner/repo, or owner/repo/PATH. Pass --ref REF to read a branch, tag, or full commit SHA (default: the repository default branch). Each read prints `snapshot: ... commit=SHA` on stderr; cite that commit, and pass --ref SHA to read the same commit again.
-
-Find repositories with wit search -p NAME. List branches with wit branches owner/repo. Backends, the disk cache, and the shared cloud cache: wit cache --help.";
+Paths can be files or directories. Supply known files together for faster searches.
+Use --ref BRANCH|TAG|SHA. Pin the commit printed on stderr with --ref SHA to repeat a read.
+See wit cache --help for backend details.";
 
 const CACHE_AFTER_HELP: &str = "Disk backend (default): force-refresh the bare-repo cache for the repository default branch, or the selected branch when --branch is set. The refill resolves the branch commit with git ls-remote, downloads that commit's pack from the shared cloud cache (WIT_CACHE_URL; on by default in release builds) and verifies it locally, and falls back to a depth-1 GitHub clone. Memory backend: open the repo over the GitHub API into RAM (prefetch tree; no WIT_CACHE_DIR writes, no shared cloud cache).\n\nPass the repository as a positional `owner/repo` or with -r/--repo. If both are given they must match.\n\nRepo-reading commands on disk normally serve cached content immediately and revalidate in the background. Pass --refresh-cache on tree, ls, cat, rg, sed, head, tail, or ast when a disk read must wait for a fresh cache.\n\nExamples:\n  wit cache ratatui/ratatui\n  wit cache -r ratatui/ratatui --ref main\n  wit cache ratatui/ratatui --ref v0.29.0\n  wit cache octocat/Hello-World --backend memory";
 
 const ROOT_AFTER_HELP: &str = "\
-Snapshot backends: repo commands (cache, branches, tree, ls, cat, rg, sed, head, tail, ast) default to the disk backend. Choose with --backend disk|memory or WIT_SNAPSHOT_BACKEND=disk|memory; --backend wins over WIT_SNAPSHOT_BACKEND. The memory backend loads a public repo over the GitHub REST API into RAM, with no WIT_CACHE_DIR writes and no shared cloud cache; it maps cache to an in-memory pin/prefetch and lists branches via the GitHub API.
+Snapshot backends: repo commands (cache, branches, tree, ls, cat, rg, sed, head, tail, ast) default to the disk backend. Choose with --backend disk|memory or WIT_SNAPSHOT_BACKEND=disk|memory; --backend wins over WIT_SNAPSHOT_BACKEND. The memory backend loads a public repo over the GitHub API into RAM (REST and authenticated GraphQL batches), with no WIT_CACHE_DIR writes and no shared cloud cache; it maps cache to an in-memory pin/prefetch and lists branches via the GitHub API.
 
 Disk cache: shallow bare repos in .wit/cache under the system temp directory (override with WIT_CACHE_DIR). Disk read order: local cache, then shared cloud pack cache, then GitHub clone. A cold cache, a moved branch, --refresh-cache, or wit cache resolves the branch commit with git ls-remote, downloads that commit's pack from the shared cloud cache, verifies it locally, and falls back to a depth-1 GitHub clone when the cloud cache is off, misses, or fails verification.
 
@@ -285,21 +276,26 @@ enum Commands {
     },
     #[command(
         name = "rg",
+        visible_alias = "grep",
         about = "Search file contents (ripgrep-style). Use -l to find files, -g to filter by type",
-        override_usage = "wit rg [OPTIONS] <PATTERN> [REPO] [PATH]...",
-        group(ArgGroup::new("repo_input").args(["repo", "repo_positional"]).required(true).multiple(true)),
-        after_help = "The primary tool for locating code. Use -l to discover which files contain a pattern (cheaper than full matches). Use -g to restrict to file types. Combine -C for context around matches.\n\nPass the repository as a positional `owner/repo` after the pattern, or with -r/--repo. If both are given they must match. Paths after the repository limit the search to those files or directories, like ripgrep.\n\nExamples:\n  wit rg 'impl Widget' ratatui/ratatui\n  wit rg -n 'fn render' ratatui/ratatui src/widgets src/lib.rs\n  wit rg -l 'struct.*Frame' -r ratatui/ratatui\n  wit rg -g '*.rs' -i 'todo' ratatui/ratatui\n  wit rg -C 3 'fn render' ratatui/ratatui\n  wit rg 'Hello' octocat/Hello-World --backend memory"
+        override_usage = "wit rg [OPTIONS] <PATTERN> [REPO] [PATH]...\n       wit rg --files [OPTIONS] [REPO] [PATH]...",
+        after_help = "Paths restrict the search to files or directories. Use --files to list paths without reading file bodies or -l to list files containing a match. Line numbers are on by default.\n\nExamples:\n  wit rg --files -g '*.rs' owner/repo src\n  wit rg --heading -C 3 'fn render' owner/repo src tests\n  wit rg -l 'struct.*Frame' -r ratatui/ratatui\n  wit rg 'Hello' octocat/Hello-World --backend memory"
     )]
     Rg {
-        /// Regex pattern to search for
-        pattern: String,
+        /// Regex pattern to search for (omit with --files)
+        #[arg(required_unless_present = "files")]
+        pattern: Option<String>,
+
+        /// List repository file paths without reading their contents
+        #[arg(long, conflicts_with_all = ["files_with_matches", "count", "long_format", "heading", "context", "before_context", "after_context", "invert_match", "word_regexp", "smart_case", "ignore_case"])]
+        files: bool,
 
         /// Repository in "owner/repo" format
         #[arg(short = 'r', long = "repo")]
         repo: Option<String>,
 
         /// Repository in "owner/repo" format (alternative to -r/--repo)
-        #[arg(value_name = "REPO")]
+        #[arg(value_name = "REPO", required_unless_present_any = ["repo", "files"])]
         repo_positional: Option<String>,
 
         /// Files or directories to search, relative to the repository root (default: all)
@@ -365,11 +361,15 @@ enum Commands {
         #[arg(short = 't', long = "type", value_name = "TYPE")]
         file_type: Option<String>,
 
-        /// Accepted for ripgrep compatibility; line numbers are always shown
-        #[arg(short = 'n', long = "line-number", hide = true)]
+        /// Show line numbers (already on)
+        #[arg(short = 'n', long = "line-number")]
         _line_number: bool,
 
-        /// Accepted for ripgrep compatibility; output is always one match per line
+        /// Print the path once per file instead of on every result line
+        #[arg(long, conflicts_with = "_no_heading")]
+        heading: bool,
+
+        /// Repeat paths on every result line (default)
         #[arg(long = "no-heading", hide = true)]
         _no_heading: bool,
 
@@ -486,7 +486,7 @@ enum Commands {
     #[command(
         name = "ast",
         about = "AST-backed search: list definitions or run tree-sitter queries",
-        after_help = "Structural search built on tree-sitter (rust, python, javascript, typescript, tsx, go, java, c). `symbols` indexes definitions with exact line ranges and nesting so you can read precisely the lines you need; `query` runs a raw tree-sitter S-expression query and prints every capture with its position.\n\nExamples:\n  wit ast symbols ratatui/ratatui src/widgets/block.rs\n  wit ast symbols ratatui/ratatui src/widgets --kind fn --name '^render'\n  wit ast symbols -r ratatui/ratatui --glob '*.rs' --json\n  wit ast query '(call_expression function: (identifier) @callee (#eq? @callee \"render\"))' ratatui/ratatui src --lang rust\n  wit ast query '(function_definition name: (identifier) @name)' owner/repo app.py"
+        after_help = "Structural search built on tree-sitter (rust, python, javascript, typescript, tsx, go, java, c). `symbols` indexes definitions with exact line ranges and nesting so you can read precisely the lines you need; `query` runs a raw tree-sitter S-expression query and prints every capture with its position.\n\nExamples:\n  wit ast symbols --source --name '^(foo|bar)$' owner/repo src/a.rs src/b.rs\n  wit ast symbols ratatui/ratatui src/widgets/block.rs\n  wit ast symbols ratatui/ratatui src/widgets --kind fn --name '^render'\n  wit ast symbols -r ratatui/ratatui --glob '*.rs' --json\n  wit ast query '(call_expression function: (identifier) @callee (#eq? @callee \"render\"))' ratatui/ratatui src --lang rust\n  wit ast query '(function_definition name: (identifier) @name)' owner/repo app.py"
     )]
     Ast {
         #[command(subcommand)]
@@ -543,7 +543,7 @@ enum SkillCommands {
 enum AstCommands {
     #[command(
         about = "List definitions (functions, types, methods, ...) with exact line ranges",
-        override_usage = "wit ast symbols [OPTIONS] [REPO] [PATH]"
+        override_usage = "wit ast symbols [OPTIONS] [REPO] [PATH]..."
     )]
     Symbols {
         /// Repository in "owner/repo" format
@@ -557,9 +557,13 @@ enum AstCommands {
         #[arg(long = "refresh-cache", action = ArgAction::SetTrue, help = REFRESH_CACHE_HELP)]
         refresh_cache: bool,
 
-        /// Repository and optional file or directory: `owner/repo [path]`, or just `[path]` when using -r/--repo
+        /// Repository and optional files or directories: owner/repo [path ...]
         #[arg(value_name = "REPO|PATH")]
         args: Vec<String>,
+
+        /// Print matching definition lines with path:start-end headers (64 KiB total)
+        #[arg(long, requires = "name", conflicts_with = "json")]
+        source: bool,
 
         /// Keep only these kind labels (fn, struct, class, method, ...); repeatable
         #[arg(short = 'k', long = "kind", value_name = "KIND", action = ArgAction::Append)]
@@ -676,8 +680,8 @@ async fn open_disk_repo(
     repo: &str,
     reference: Option<&str>,
     mode: CacheAcquisitionMode,
-) -> anyhow::Result<gix::Repository> {
-    let (repository, provenance) = cache_github_ref(repo, reference, mode).await?;
+) -> anyhow::Result<CachedRead> {
+    let (repository, provenance) = open_github_ref(repo, reference, mode).await?;
     eprintln!("{}", provenance.render());
     Ok(repository)
 }
@@ -801,29 +805,33 @@ fn rg_type_glob(name: &str) -> anyhow::Result<&'static str> {
 ///
 /// - `wit --ref REF CMD ...` (or `--branch`, or `--ref=REF`) moves the flag after the
 ///   subcommand, where it is defined.
-/// - `wit grep ...` fails with the equivalent `wit rg` usage instead of clap's generic error.
-fn normalize_agent_argv(
-    mut args: Vec<std::ffi::OsString>,
-) -> anyhow::Result<Vec<std::ffi::OsString>> {
-    let first = args.get(1).and_then(|a| a.to_str()).map(str::to_string);
-    match first.as_deref() {
-        Some("--ref" | "--branch") if args.len() >= 4 => {
-            let flag: Vec<_> = args.drain(1..3).collect();
-            args.splice(2..2, flag);
-        }
+fn normalize_agent_argv(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let count = match args.get(1).and_then(|a| a.to_str()) {
+        Some("--ref" | "--branch") if args.len() >= 4 => 2,
         Some(flag)
             if (flag.starts_with("--ref=") || flag.starts_with("--branch=")) && args.len() >= 3 =>
         {
-            let flag = args.remove(1);
-            args.insert(2, flag);
+            1
         }
-        Some("grep") => anyhow::bail!(
-            "wit has no grep subcommand; use `wit rg PATTERN owner/repo[/PATH]` \
-             (line numbers are always shown; -i ignore case, -l file names, -w words, -C N context, -t rust or -g '*.rs' to filter)"
-        ),
-        _ => {}
+        _ => 0,
+    };
+    if count != 0 {
+        let flag: Vec<_> = args.drain(1..=count).collect();
+        let index = if args.get(1).is_some_and(|a| a == "ast") && args.len() > 2 {
+            3
+        } else {
+            2
+        };
+        args.splice(index..index, flag);
     }
-    Ok(args)
+    // rg already searches recursively. Accept grep's common -rn spelling
+    // without interpreting "n" as the argument to wit's -r/--repo.
+    if args.get(1).is_some_and(|a| a == "grep")
+        && args.get(2).is_some_and(|a| a == "-rn" || a == "-nr")
+    {
+        args[2] = "-n".into();
+    }
+    args
 }
 
 /// Default `wit cat` line limit. Above it, cat prints the first lines and a note.
@@ -1113,11 +1121,25 @@ async fn open_memory_snapshot(
     repo: &str,
     branch: Option<&str>,
 ) -> anyhow::Result<wit_snapshot::MemorySnapshot<wit_snapshot::ReqwestGitHubClient>> {
-    let backend = MemoryBackend::from_env().map_err(|err| anyhow::anyhow!(err))?;
-    backend
-        .open(repo, branch)
-        .await
-        .map_err(|err| anyhow::anyhow!(err))
+    Ok(MemoryBackend::from_env()?
+        .open_paths(repo, branch, &[])
+        .await?)
+}
+
+async fn memory_file(
+    repo: &str,
+    reference: Option<&str>,
+    path: &str,
+    ignore: &[String],
+) -> anyhow::Result<String> {
+    if IgnoreMatcher::new(ignore)?.is_ignored(&wit_snapshot::normalize_repo_path(path)) {
+        anyhow::bail!("File '{path}' is excluded by --ignore");
+    }
+    let snap = MemoryBackend::from_env()?
+        .open_paths(repo, reference, &[path.to_owned()])
+        .await?;
+    print_memory_provenance(snap.provenance());
+    read_memory_text(&snap, path, &[]).await
 }
 
 fn print_memory_provenance(provenance: &SnapshotProvenance) {
@@ -1214,15 +1236,36 @@ fn print_snapshot_tree<S: RepoSnapshot>(
     path: Option<&str>,
     long: bool,
     ignore_patterns: &[String],
+    limit: usize,
 ) -> anyhow::Result<()> {
     let view = snap.tree(path).map_err(|err| anyhow::anyhow!(err))?;
     let ignore = IgnoreMatcher::new(ignore_patterns)?;
+    let filtered = view
+        .entries
+        .iter()
+        .filter(|entry| !ignore.is_ignored(&entry.path));
+    if let Some(overview) = wit::gitops::ops::tree_overview_from_paths(
+        filtered.clone().map(|entry| entry.path.as_str()),
+        path,
+        limit,
+    ) {
+        let provenance = snap.provenance();
+        println!("{}", overview.text);
+        eprintln!(
+            "{}",
+            tree_overview_note(
+                &provenance.repo,
+                path,
+                Some(&provenance.commit_sha),
+                &overview,
+                limit
+            )
+        );
+        return Ok(());
+    }
     println!("{}", view.root);
-    let mut dirs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for entry in &view.entries {
-        if ignore.is_ignored(&entry.path) {
-            continue;
-        }
+
+    for entry in filtered {
         let relative = if let Some(base) = path {
             let base = base.trim_end_matches('/');
             entry
@@ -1235,11 +1278,6 @@ fn print_snapshot_tree<S: RepoSnapshot>(
         };
         if relative.is_empty() {
             continue;
-        }
-        if let Some((dir, name)) = relative.rsplit_once('/') {
-            dirs.entry(dir.to_string()).or_default().push(name);
-        } else {
-            dirs.entry(String::new()).or_default().push(relative);
         }
         let label = if long {
             if let Some(size) = entry.size_bytes {
@@ -1255,13 +1293,59 @@ fn print_snapshot_tree<S: RepoSnapshot>(
         };
         println!("  {label}");
     }
-    let _ = dirs;
+
     Ok(())
+}
+
+/// Bounded whole-line excerpts in lexical order. A nested match already
+/// covered by its parent costs no extra output tokens.
+#[derive(Default)]
+struct SourceOutput {
+    text: String,
+    omitted: Option<String>,
+}
+
+impl SourceOutput {
+    fn push(&mut self, path: &str, text: &str, symbols: &[ast::AstSymbol]) {
+        const LIMIT: usize = 64 * 1024;
+        let mut lines = text.lines().enumerate().peekable();
+        let mut covered = 0;
+        for symbol in symbols {
+            if symbol.end_line <= covered {
+                continue;
+            }
+            let start = symbol.start_line.max(covered + 1);
+            let header = format!("{path}:{start}-{}\n", symbol.end_line);
+            let checkpoint = self.text.len();
+            if checkpoint + header.len() > LIMIT {
+                self.omitted = Some(header);
+                return;
+            }
+            self.text.push_str(&header);
+            while let Some(&(index, line)) = lines.peek() {
+                if index >= symbol.end_line {
+                    break;
+                }
+                lines.next();
+                if index + 1 < start {
+                    continue;
+                }
+                if self.text.len() + line.len() + 1 > LIMIT {
+                    self.text.truncate(checkpoint);
+                    self.omitted = Some(header);
+                    return;
+                }
+                self.text.push_str(line);
+                self.text.push('\n');
+            }
+            covered = symbol.end_line;
+        }
+    }
 }
 
 /// What `wit ast` does with each visited file.
 enum AstJob {
-    Symbols(SymbolFilter),
+    Symbols(SymbolFilter, bool),
     Query {
         language: AstLanguage,
         query: String,
@@ -1283,7 +1367,7 @@ struct AstFileReport {
 async fn run_ast(
     command: AstCommands,
     ignore_patterns: &[String],
-    argv: &[impl AsRef<str>],
+    argv: &[String],
 ) -> anyhow::Result<()> {
     let (repo, branch, refresh_cache, args, glob, lang, max_files, json, backend, job) =
         match command {
@@ -1293,6 +1377,7 @@ async fn run_ast(
                 refresh_cache,
                 args,
                 kind,
+                source,
                 name,
                 glob,
                 lang,
@@ -1320,7 +1405,7 @@ async fn run_ast(
                     max_files,
                     json,
                     backend,
-                    AstJob::Symbols(filter),
+                    AstJob::Symbols(filter, source),
                 )
             }
             AstCommands::Query {
@@ -1351,7 +1436,17 @@ async fn run_ast(
                 },
             ),
         };
-    let (repo, path) = resolve_repo_and_optional_path(repo, args, argv)?;
+    let (repo, paths) = if matches!(job, AstJob::Symbols(..)) {
+        let mut args = args.into_iter();
+        rg_repo_and_paths(repo, args.next(), args.collect())?
+    } else {
+        let (repo, path) = resolve_repo_and_optional_path(repo, args, argv)?;
+        (repo, path.into_iter().collect())
+    };
+    let path = paths.first().cloned();
+    if let Some(path) = &path {
+        remember_retry_command(argv, &repo, path);
+    }
     let language_filter = match lang.as_deref() {
         Some(name) => Some(AstLanguage::from_name(name).ok_or_else(|| {
             anyhow::anyhow!(
@@ -1377,12 +1472,23 @@ async fn run_ast(
         symbols => symbols,
     };
     let walk = BlobWalkOptions {
-        path_prefix: path.clone(),
+        path_prefix: None,
         glob,
         ignore: ignore_patterns.to_vec(),
         max_bytes: ast::MAX_AST_SOURCE_BYTES,
     };
 
+    let accepts = |file: &str| {
+        (paths.is_empty()
+            || paths
+                .iter()
+                .any(|prefix| wit::gitops::ops::path_under_prefix(file, prefix)))
+            && AstLanguage::from_path(file).is_some_and(|lang| match &job {
+                AstJob::Symbols(..) => language_filter.is_none_or(|wanted| wanted == lang),
+                AstJob::Query { language, .. } => *language == lang,
+            })
+    };
+    let mut excerpts = SourceOutput::default();
     let mut reports: Vec<AstFileReport> = Vec::new();
     let mut parsed = 0usize;
     let mut truncated = false;
@@ -1390,17 +1496,19 @@ async fn run_ast(
         let Some(file_language) = AstLanguage::from_path(file_path) else {
             return Ok(true);
         };
-        if language_filter.is_some_and(|wanted| wanted != file_language) {
-            return Ok(true);
-        }
+
         if parsed >= max_files {
             truncated = true;
             return Ok(false);
         }
         let report = match &job {
-            AstJob::Symbols(filter) => {
+            AstJob::Symbols(filter, source) => {
                 parsed += 1;
                 let symbols = ast::symbols(file_language, text, filter)?;
+                if *source {
+                    excerpts.push(file_path, text, &symbols);
+                    return Ok(excerpts.omitted.is_none());
+                }
                 AstFileReport {
                     path: file_path.to_string(),
                     language: file_language.name(),
@@ -1409,10 +1517,7 @@ async fn run_ast(
                     captures: Vec::new(),
                 }
             }
-            AstJob::Query { language, query } => {
-                if *language != file_language {
-                    return Ok(true);
-                }
+            AstJob::Query { query, .. } => {
                 parsed += 1;
                 let captures = ast::run_query(file_language, text, query)?;
                 AstFileReport {
@@ -1432,12 +1537,25 @@ async fn run_ast(
         CliSnapshotBackend::Disk => {
             let repository =
                 open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache)).await?;
-            walk_text_blobs(&repository, &walk, &mut visit)?;
+            wit::gitops::ops::ensure_search_paths_exist(&repository, &paths)?;
+            walk_text_blobs_filtered(&repository, &walk, accepts, &mut visit)?;
         }
         CliSnapshotBackend::Memory => {
-            let snap = open_memory_snapshot(&repo, branch.as_deref()).await?;
+            let backend = MemoryBackend::from_env()?;
+            let snap = if paths.len() > max_files
+                || !ignore_patterns.is_empty()
+                || walk.glob.is_some()
+                || language_filter.is_some()
+            {
+                backend.open_index(&repo, branch.as_deref(), &paths).await?
+            } else {
+                backend.open_paths(&repo, branch.as_deref(), &paths).await?
+            };
             print_memory_provenance(snap.provenance());
-            walk_memory_text_blobs(&snap, &walk, &mut visit).await?;
+            wit::snapshot::ensure_memory_paths_exist(&snap, &paths)?;
+            truncated =
+                walk_memory_text_blobs_filtered(&snap, &walk, accepts, max_files, &mut visit)
+                    .await?;
         }
     }
 
@@ -1454,13 +1572,21 @@ async fn run_ast(
         );
     }
 
-    if json {
+    if matches!(job, AstJob::Symbols(_, true)) {
+        print!("{}", excerpts.text);
+        if let Some(header) = excerpts.omitted {
+            eprintln!(
+                "note: stopped before {} (64 KiB source limit). Narrow --name or PATH, or use cat --lines",
+                header.trim_end()
+            );
+        }
+    } else if json {
         println!("{}", serde_json::to_string_pretty(&reports)?);
     } else {
         let mut blocks = Vec::new();
         for report in &reports {
             match &job {
-                AstJob::Symbols(_) => {
+                AstJob::Symbols(..) => {
                     if report.symbols.is_empty() && path.as_deref() != Some(report.path.as_str()) {
                         continue;
                     }
@@ -1582,7 +1708,7 @@ async fn async_main() -> anyhow::Result<()> {
     ensure_rustls_provider();
     let argv: Vec<String> = std::env::args().collect();
     let cli = WitCli::from_arg_matches(
-        &cli_command().get_matches_from(normalize_agent_argv(std::env::args_os().collect())?),
+        &cli_command().get_matches_from(normalize_agent_argv(std::env::args_os().collect())),
     )
     .unwrap_or_else(|err| err.exit());
     wit_snapshot::auth::configure_host(cli.hostname.as_deref())?;
@@ -1640,16 +1766,10 @@ async fn async_main() -> anyhow::Result<()> {
                 CliSnapshotBackend::Memory => {
                     let snap = open_memory_snapshot(&repo, branch.as_deref()).await?;
                     print_memory_provenance(snap.provenance());
-                    // Prefetch tree is already done by open; warm a few root blobs when cheap.
-                    let root = snap.list(None).map_err(|err| anyhow::anyhow!(err))?;
-                    let mut warmed = 0usize;
-                    for entry in root.into_iter().take(8) {
-                        if entry.kind == EntryKind::File && snap.read(&entry.path).await.is_ok() {
-                            warmed += 1;
-                        }
-                    }
+                    // This process exits after printing the pin. Warming blobs
+                    // cannot accelerate a later CLI invocation.
                     println!(
-                        "Pinned memory snapshot {}@{} (warmed {warmed} root blobs)",
+                        "Pinned memory snapshot {}@{}",
                         snap.provenance().repo,
                         snap.provenance().commit_sha
                     );
@@ -1685,6 +1805,7 @@ async fn async_main() -> anyhow::Result<()> {
                         limit,
                     )? {
                         Some(overview) => {
+                            drop(repository);
                             println!("{}", overview.text);
                             let note = tree_overview_note(
                                 &repo,
@@ -1696,18 +1817,26 @@ async fn async_main() -> anyhow::Result<()> {
                             println!("{note}");
                             eprintln!("{note}");
                         }
-                        None => build_tree_with_ignore(
-                            &repository,
-                            path.as_deref(),
-                            long,
-                            &ignore_patterns,
-                        )?,
+                        None => {
+                            let tree =
+                                collect_tree(&repository, path.as_deref(), long, &ignore_patterns)?;
+                            drop(repository);
+                            ptree::print_tree(&tree)?;
+                        }
                     }
                 }
                 CliSnapshotBackend::Memory => {
-                    let snap = open_memory_snapshot(&repo, branch.as_deref()).await?;
+                    let snap = MemoryBackend::from_env()?
+                        .open_index(&repo, branch.as_deref(), path.as_slice())
+                        .await?;
                     print_memory_provenance(snap.provenance());
-                    print_snapshot_tree(&snap, path.as_deref(), long, &ignore_patterns)?;
+                    print_snapshot_tree(
+                        &snap,
+                        path.as_deref(),
+                        long,
+                        &ignore_patterns,
+                        if full { 0 } else { tree_max_lines() },
+                    )?;
                 }
             }
         }
@@ -1733,10 +1862,13 @@ async fn async_main() -> anyhow::Result<()> {
                     wit::gitops::ops::ensure_repo_path_exists(&repository, path.as_deref())?;
                     let entries =
                         list_dir_with_ignore(&repository, path.as_deref(), long, &ignore_patterns)?;
+                    drop(repository);
                     print_ls_entries(&entries, long);
                 }
                 CliSnapshotBackend::Memory => {
-                    let snap = open_memory_snapshot(&repo, branch.as_deref()).await?;
+                    let snap = MemoryBackend::from_env()?
+                        .open_index(&repo, branch.as_deref(), path.as_slice())
+                        .await?;
                     print_memory_provenance(snap.provenance());
                     let entries = snap
                         .list(path.as_deref())
@@ -1789,9 +1921,7 @@ async fn async_main() -> anyhow::Result<()> {
                     read_file_with_ignore(&repository, &path, &ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
-                    let snap = open_memory_snapshot(&repo, branch.as_deref()).await?;
-                    print_memory_provenance(snap.provenance());
-                    read_memory_text(&snap, &path, &ignore_patterns).await?
+                    memory_file(&repo, branch.as_deref(), &path, &ignore_patterns).await?
                 }
             };
 
@@ -1875,6 +2005,7 @@ async fn async_main() -> anyhow::Result<()> {
             branch,
             refresh_cache,
             pattern,
+            files,
             ignore_case,
             smart_case,
             word_regexp,
@@ -1890,9 +2021,21 @@ async fn async_main() -> anyhow::Result<()> {
             file_type,
             _line_number: _,
             _no_heading: _,
+            heading,
             backend,
         } => {
-            let (repo, paths) = rg_repo_and_paths(repo, repo_positional, paths)?;
+            // With --files the first positional is the repo (or a path
+            // after -r). Shift the remaining positionals back one slot.
+            let (pattern, positional, paths) = if files {
+                (
+                    None,
+                    pattern,
+                    repo_positional.into_iter().chain(paths).collect(),
+                )
+            } else {
+                (pattern, repo_positional, paths)
+            };
+            let (repo, paths) = rg_repo_and_paths(repo, positional, paths)?;
             if let Some(path) = paths.first() {
                 remember_retry_command(&argv, &repo, path);
             }
@@ -1919,7 +2062,7 @@ async fn async_main() -> anyhow::Result<()> {
 
             #[allow(clippy::large_enum_variant)]
             enum RgSource {
-                Disk(gix::Repository),
+                Disk(CachedRead),
                 Memory(wit_snapshot::MemorySnapshot<wit_snapshot::ReqwestGitHubClient>),
             }
 
@@ -1934,10 +2077,50 @@ async fn async_main() -> anyhow::Result<()> {
                     RgSource::Disk(repository)
                 }
                 CliSnapshotBackend::Memory => {
-                    let snap = open_memory_snapshot(&repo, branch.as_deref()).await?;
+                    let backend = MemoryBackend::from_env()?;
+                    let snap = if files
+                        || opts.max_count == Some(0)
+                        || !opts.ignore.is_empty()
+                        || opts.glob.is_some()
+                    {
+                        backend
+                            .open_index(&repo, branch.as_deref(), &opts.paths)
+                            .await?
+                    } else {
+                        backend
+                            .open_paths(&repo, branch.as_deref(), &opts.paths)
+                            .await?
+                    };
                     print_memory_provenance(snap.provenance());
+                    wit::snapshot::ensure_memory_paths_exist(&snap, &opts.paths)?;
                     RgSource::Memory(snap)
                 }
+            };
+
+            let Some(pattern) = pattern else {
+                let paths: Vec<_> = match &source {
+                    RgSource::Disk(repository) => wit::gitops::ops::sorted_blob_paths(repository)?
+                        .into_iter()
+                        .map(|(path, _)| path)
+                        .collect(),
+                    RgSource::Memory(snap) => snap
+                        .walk_entries()
+                        .into_iter()
+                        .filter(|entry| entry.kind == EntryKind::File)
+                        .map(|entry| entry.path)
+                        .collect(),
+                };
+                drop(source);
+                let ignore = IgnoreMatcher::new(&opts.ignore)?;
+                let selects = opts.selector()?;
+                for path in paths
+                    .into_iter()
+                    .filter(|path| selects(path) && !ignore.is_ignored(path))
+                    .take(opts.max_count.unwrap_or(usize::MAX))
+                {
+                    println!("{path}");
+                }
+                return Ok(());
             };
 
             let result = match &source {
@@ -1947,6 +2130,7 @@ async fn async_main() -> anyhow::Result<()> {
 
             match result {
                 GrepResult::Matches(matches) => {
+                    drop(source);
                     if matches.is_empty() {
                         return Ok(());
                     }
@@ -1956,10 +2140,13 @@ async fn async_main() -> anyhow::Result<()> {
 
                     for m in matches {
                         if m.path != current_file {
-                            if !current_file.is_empty() && has_context {
+                            if !current_file.is_empty() && (has_context || heading) {
                                 println!();
                             }
                             current_file = m.path.clone();
+                            if heading {
+                                println!("{}", current_file.magenta());
+                            }
                         }
 
                         if m.line_number == 0 && m.content == "--" {
@@ -1968,7 +2155,10 @@ async fn async_main() -> anyhow::Result<()> {
                         }
 
                         let line_num = m.line_number.to_string();
-                        if m.is_context {
+                        if heading {
+                            let sep = if m.is_context { '-' } else { ':' };
+                            println!("{line_num}{sep}{}", m.content);
+                        } else if m.is_context {
                             println!(
                                 "{}{}{}{} {}",
                                 m.path.magenta(),
@@ -1990,6 +2180,9 @@ async fn async_main() -> anyhow::Result<()> {
                     }
                 }
                 GrepResult::Files(files) => {
+                    // Finish all file reads before writing to a downstream
+                    // command which might itself open the same branch.
+                    let mut lengths = Vec::new();
                     if long_format {
                         for file in &files {
                             let content = match &source {
@@ -1998,29 +2191,25 @@ async fn async_main() -> anyhow::Result<()> {
                                     read_memory_text(snap, file, &[]).await.ok()
                                 }
                             };
-                            match content {
-                                Some(text) => {
-                                    let lines = text.lines().count();
-                                    let tokens = lines * 5;
-                                    println!(
-                                        "{:>6} ln  {:<40} (~{} tok)",
-                                        lines,
-                                        file.magenta(),
-                                        tokens
-                                    );
-                                }
-                                None => {
-                                    println!("{}", file.magenta());
-                                }
-                            }
+                            lengths.push(content.map(|text| text.lines().count()));
                         }
-                    } else {
-                        for file in files {
+                    }
+                    drop(source);
+                    for (index, file) in files.iter().enumerate() {
+                        if let Some(Some(lines)) = lengths.get(index) {
+                            println!(
+                                "{:>6} ln  {:<40} (~{} tok)",
+                                lines,
+                                file.magenta(),
+                                lines * 5
+                            );
+                        } else {
                             println!("{}", file.magenta());
                         }
                     }
                 }
                 GrepResult::Counts(counts) => {
+                    drop(source);
                     for (path, count) in counts {
                         println!("{}:{}", path.magenta(), count.to_string().green());
                     }
@@ -2048,9 +2237,8 @@ async fn async_main() -> anyhow::Result<()> {
                     head_with_ignore(&repository, &path, lines, number, &ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
-                    let snap = open_memory_snapshot(&repo, branch.as_deref()).await?;
-                    print_memory_provenance(snap.provenance());
-                    let content = read_memory_text(&snap, &path, &ignore_patterns).await?;
+                    let content =
+                        memory_file(&repo, branch.as_deref(), &path, &ignore_patterns).await?;
                     head_from_text(&content, lines, number)
                 }
             };
@@ -2090,9 +2278,7 @@ async fn async_main() -> anyhow::Result<()> {
                     read_file_with_ignore(&repository, &path, &effective_ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
-                    let snap = open_memory_snapshot(&repo, branch.as_deref()).await?;
-                    print_memory_provenance(snap.provenance());
-                    read_memory_text(&snap, &path, &effective_ignore_patterns).await?
+                    memory_file(&repo, branch.as_deref(), &path, &effective_ignore_patterns).await?
                 }
             };
             let program = sed::parse_script(&scripts)?;
@@ -2138,9 +2324,8 @@ async fn async_main() -> anyhow::Result<()> {
                     )?
                 }
                 CliSnapshotBackend::Memory => {
-                    let snap = open_memory_snapshot(&repo, branch.as_deref()).await?;
-                    print_memory_provenance(snap.provenance());
-                    let content = read_memory_text(&snap, &path, &ignore_patterns).await?;
+                    let content =
+                        memory_file(&repo, branch.as_deref(), &path, &ignore_patterns).await?;
                     tail_from_text(&content, lines, from_line, number)
                 }
             };
@@ -2812,7 +2997,7 @@ mod tests {
                 ..
             } => {
                 assert!(refresh_cache);
-                assert_eq!(pattern, "needle");
+                assert_eq!(pattern.as_deref(), Some("needle"));
             }
             _ => panic!("expected rg command"),
         }
@@ -3068,19 +3253,35 @@ mod tests {
     fn agent_argv_shapes_are_normalized() {
         let os = |v: &[&str]| v.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
         assert_eq!(
-            normalize_agent_argv(os(&["wit", "--ref", "v1", "cat", "o/r", "a"])).unwrap(),
+            normalize_agent_argv(os(&["wit", "--ref", "v1", "cat", "o/r", "a"])),
             os(&["wit", "cat", "--ref", "v1", "o/r", "a"])
         );
         assert_eq!(
-            normalize_agent_argv(os(&["wit", "--branch=dev", "ls", "o/r"])).unwrap(),
+            normalize_agent_argv(os(&["wit", "--branch=dev", "ls", "o/r"])),
             os(&["wit", "ls", "--branch=dev", "o/r"])
         );
         assert_eq!(
-            normalize_agent_argv(os(&["wit", "cat", "o/r", "a"])).unwrap(),
+            normalize_agent_argv(os(&["wit", "cat", "o/r", "a"])),
             os(&["wit", "cat", "o/r", "a"])
         );
-        let grep = normalize_agent_argv(os(&["wit", "grep", "-rn", "x", "o/r"])).unwrap_err();
-        assert!(grep.to_string().contains("wit rg PATTERN"), "{grep}");
+        assert_eq!(
+            normalize_agent_argv(os(&["wit", "--ref", "dev", "ast", "symbols", "o/r"])),
+            os(&["wit", "ast", "symbols", "--ref", "dev", "o/r"])
+        );
+        WitCli::try_parse_from(["wit", "grep", "-n", "x", "o/r"]).unwrap();
+    }
+
+    #[test]
+    fn source_budget_keeps_only_complete_definitions() {
+        let text = format!(
+            "fn small() {{}}\nfn huge() {{ /* {} */ }}",
+            "λ".repeat(40_000)
+        );
+        let symbols = ast::symbols(AstLanguage::Rust, &text, &SymbolFilter::default()).unwrap();
+        let mut output = SourceOutput::default();
+        output.push("a.rs", &text, &symbols);
+        assert_eq!(output.text, "a.rs:1-1\nfn small() {}\n");
+        assert_eq!(output.omitted.as_deref(), Some("a.rs:2-2\n"));
     }
 
     #[test]
@@ -3616,7 +3817,7 @@ mod tests {
                 repo_positional,
                 ..
             } => {
-                assert_eq!(pattern, "TODO");
+                assert_eq!(pattern.as_deref(), Some("TODO"));
                 assert_eq!(
                     resolve_repo_only(repo, repo_positional).unwrap(),
                     "owner/repo"

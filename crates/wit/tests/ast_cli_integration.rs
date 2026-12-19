@@ -267,3 +267,95 @@ fn ast_query_runs_tree_sitter_queries_across_files() -> anyhow::Result<()> {
     assert!(String::from_utf8_lossy(&bad_query.stderr).contains("invalid tree-sitter query"));
     Ok(())
 }
+
+#[test]
+fn source_returns_exact_lines_once_in_path_order() -> anyhow::Result<()> {
+    let fixture = seed()?;
+    let args = [
+        "ast",
+        "symbols",
+        "--source",
+        "--name",
+        "^(Runner|run|helper)$",
+        "owner/repo",
+        "src",
+        "app.py",
+        "src/lib.rs",
+    ];
+    let output = wit(&fixture, &args)?;
+    assert_eq!(
+        stdout(&output),
+        concat!(
+            "app.py:1-3\nclass Runner:\n    def run(self):\n        return helper()\n",
+            "app.py:6-7\ndef helper():\n    return 1\n",
+            "src/lib.rs:15-17\nfn helper(s: &str) -> String {\n    s.to_string()\n}\n",
+        )
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .matches("snapshot:")
+            .count(),
+        1
+    );
+    let limited = wit(&fixture, &[&args[..], &["--max-files", "1"]].concat())?;
+    assert!(!stdout(&limited).contains("src/lib.rs"));
+    assert!(String::from_utf8_lossy(&limited.stderr).contains("stopped after 1 files"));
+    let filtered = wit(&fixture, &[&args[..], &["--ignore", "app.py"]].concat())?;
+    assert!(stdout(&filtered).starts_with("src/lib.rs:15-17\n"));
+    let missing = wit(
+        &fixture,
+        &["ast", "symbols", "owner/repo", "app.py", "lib.rs"],
+    )?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Did you mean: src/lib.rs?"));
+    assert!(missing.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn list_paths_filters_without_examining_blob_contents() -> anyhow::Result<()> {
+    let fixture = seed()?;
+    for args in [
+        vec!["rg", "--files", "owner/repo", "src", "app.py", "-t", "rust"],
+        vec![
+            "rg",
+            "--files",
+            "-r",
+            "owner/repo",
+            "src",
+            "app.py",
+            "-g",
+            "*.rs",
+        ],
+        vec!["grep", "--files", "owner/repo/src"],
+    ] {
+        assert_eq!(stdout(&wit(&fixture, &args)?), "src/lib.rs\n");
+    }
+    assert_eq!(
+        stdout(&wit(
+            &fixture,
+            &["rg", "--files", "owner/repo", "--ignore", "*.md", "-m", "2"]
+        )?),
+        "app.py\nlogo.png\n"
+    );
+    assert!(stdout(&wit(&fixture, &["rg", "--files", "owner/repo", "-m", "0"])?).is_empty());
+    for args in [
+        vec!["ast", "symbols", "--source", "owner/repo"],
+        vec![
+            "ast",
+            "symbols",
+            "--source",
+            "--name",
+            "foo",
+            "--json",
+            "owner/repo",
+        ],
+        vec!["rg", "--files", "-l", "owner/repo"],
+        vec!["rg", "--files", "-C", "3", "owner/repo"],
+    ] {
+        let output = wit(&fixture, &args)?;
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("snapshot:"));
+    }
+    Ok(())
+}

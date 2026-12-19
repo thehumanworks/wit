@@ -18,6 +18,7 @@ This is a Cargo workspace with several crates:
 ### `crates/wit-snapshot/` — no-FS memory snapshots (+ wasm32 fetch client)
 - `src/lib.rs`: `SnapshotBackend` / `RepoSnapshot` traits and shared provenance types.
 - `src/memory.rs`: `MemoryBackend<C: GitHubHttpClient>` — sole no-FS snapshot impl (`open` / `list` / `tree` / `read`).
+- `src/memory/files.rs` (native HTTP) batches explicit CLI reads and filtered scans through GitHub.com GraphQL when authenticated. Use `open_index` for metadata-only reads. A scoped snapshot covers only the requested paths and descendants.
 - `src/fetch.rs` + `src/wasm_abi.rs` (wasm32 only): `FetchGitHubClient` via host `http_get`; exports `open` / `list` / `read` + typed errors.
 - Native `ReqwestGitHubClient` stays behind the `http` feature; wasm32 builds use `--no-default-features` (no reqwest).
 - `src/bin/wit_nofS_demo.rs`: Live + fixture demo harness (`cargo run -p wit-snapshot --features demo --bin wit-nofS-demo`).
@@ -79,11 +80,11 @@ This is a Cargo workspace with several crates:
 | `tree`     | `t`   | Show file tree of a repo (or subtree) | `-r` / `--repo`, `-l` (line counts + token estimates) |
 | `ls`       |       | List directory contents (non-recursive, one level) | `-r` / `--repo`, `-l` (line counts + token estimates) |
 | `cat`      |       | Print file contents (POSIX cat flags: -n, -b, -s, -E, -T, -A); prints the first 500 lines of longer files and the next `wit sed` command unless `--full` (`WIT_CAT_MAX_LINES`, 0 = off) | `-r` / `--repo` |
-| `rg`       |       | Ripgrep-style search within a cached repo | `-r` / `--repo`, `-l`, `-g`, `-C`, `--long` (sizes with `-l`) |
+| `rg`       | `grep` | Ripgrep-style search within a cached repo | `-r` / `--repo`, `-l`, `-g`, `-C`, `--files`, `--heading`, `--long` (sizes with `-l`) |
 | `sed`      |       | POSIX-style sed on a file from a cached repo | `-r` / `--repo`, `-n`, `-e`, `-f` |
 | `head`     |       | First N lines of a file (default: 10) | `-r` / `--repo`, `-n`, `-N` |
 | `tail`     |       | Last N lines / from line N onward | `-r` / `--repo`, `-n`, `-p`, `-N` |
-| `ast`      |       | tree-sitter structural search: `symbols` (definitions with exact ranges) or `query` (raw tree-sitter query) | `-k/--kind`, `--name`, `-g`, `--lang`, `--json` |
+| `ast`      |       | tree-sitter structural search: `symbols` (definitions with exact ranges) or `query` (raw tree-sitter query) | `-k/--kind`, `--name`, `--source`, `-g`, `--lang`, `--json` |
 | `skill`    |       | Print or install the bundled agent skill | `load`, `install --path` |
 | `mcp`      |       | Start the MCP server (direct by default; Code Mode experimental) | `--transport stdio`, `--mode` |
 

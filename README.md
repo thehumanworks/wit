@@ -130,6 +130,19 @@ For development, `nix develop` gives the pinned toolchain for every check in thi
 
 ## Quick Start
 
+For a headless investigation of a public repository, set the backend once.
+If you know the definition names, ask for their source directly.
+
+```bash
+export WIT_SNAPSHOT_BACKEND=memory
+wit ast symbols --source --name '^(should_strip_auth|get_auth_from_url)$' psf/requests src/requests
+wit rg --heading -C 2 'should_strip_auth' psf/requests src/requests/sessions.py
+```
+
+Use `--ref SHA` from the first result to keep later reads on that commit.
+For repeated wide scans, the default disk cache can be faster. See the
+[agent evaluation](benchmarks/navigation/README.md) for measurements.
+
 ```bash
 wit search -p 'ratatui' -l 'Rust'                        # Find repos
 wit tree -r ratatui/ratatui                                   # See structure
@@ -355,7 +368,7 @@ wit cat -r ratatui/ratatui src/main.rs --ignore 'src/main.rs'   # blocked (expli
 | `tree` | `t` | Show the file tree of a repository (or subtree). Use -l for line counts |
 | `ls` | | List directory contents (non-recursive). Use -l for file sizes |
 | `cat` | | Print a file's contents. Use -n for line numbers |
-| `rg` | | Search file contents (ripgrep-style). Use -l to find files, -g to filter by type |
+| `rg` | `grep` | Search file contents (ripgrep-style). Use -l to find files, -g to filter by type |
 | `sed` | | Extract or transform file content using sed scripts (POSIX-style, Rust regex) |
 | `head` | | Print the first N lines of a file (default: 10) |
 | `tail` | | Print the last N lines of a file, or from line N onward |
@@ -462,9 +475,20 @@ Hosted limits: 30-day retention, 512 MiB per pack, 3 GB total (oldest evicted fi
 
 ### Snapshot backends (disk vs memory)
 
-Repo commands (`cache`, `branches`, `tree`, `ls`, `cat`, `rg`, `sed`, `head`, `tail`, `ast`) default to the **disk** backend: the local bare-repo cache above, filled from the shared cloud cache or a GitHub clone. Pass `--backend memory` (or set `WIT_SNAPSHOT_BACKEND=memory`; the flag wins over the variable) to load a **public** repository over the GitHub REST API into RAM with **zero** `WIT_CACHE_DIR` writes and no shared cloud cache. Provenance (`commit_sha`, `tree_sha`, backend label) is printed on stderr.
+Repo commands (`cache`, `branches`, `tree`, `ls`, `cat`, `rg`, `sed`, `head`, `tail`, `ast`) default to the **disk** backend: the local bare-repo cache above, filled from the shared cloud cache or a GitHub clone. Pass `--backend memory` (or set `WIT_SNAPSHOT_BACKEND=memory`; the flag wins over the variable) to load a **public** repository over the GitHub API into RAM with **zero** `WIT_CACHE_DIR` writes and no shared cloud cache. The CLI prints the repository, commit and backend on stderr.
 
-Memory covers `tree` / `ls` / `cat` / `rg` / `sed` / `head` / `tail` / `ast` (including `--ref`, `--ignore`, `-l`, and `-n` where those flags apply). `wit cache --backend memory` pins/opens the in-memory snapshot (prefetch tree; optional root-blob warm) instead of cloning. `wit branches --backend memory` lists branches via the GitHub API. `wit search` always uses the GitHub REST API and never needs the disk cache.
+On GitHub.com, when a token or local `gh` login is available, native CLI
+file reads can fetch up to eight explicit paths from one commit in one
+GraphQL request. Searches can batch up to 32 selected files at a time.
+For a single directory, Wit can read the subtree directly even when GitHub
+truncates the repository-wide tree. Pass the directory as a positional
+path for this optimization. Missing or incomplete batches fall back to REST.
+Anonymous and enterprise reads use REST. Memory scans skip binary and oversized files
+(1 MiB per file) and fail on unreadable API results. Narrow paths and
+globs to reduce transfers. The memory backend still downloads entire
+selected files before slicing them and does not persist between commands.
+
+Memory covers `tree` / `ls` / `cat` / `rg` / `sed` / `head` / `tail` / `ast` (including `--ref`, `--ignore`, `-l`, and `-n` where those flags apply). `wit cache --backend memory` pins/opens the in-memory snapshot (tree only, with the commit to reuse via `--ref`) instead of cloning. `wit branches --backend memory` lists branches via the GitHub API. `wit search` always uses the GitHub REST API and never needs the disk cache.
 
 Pass the repository as a positional `owner/repo` or with `-r/--repo` (if both are given they must match):
 
@@ -526,11 +550,27 @@ wit cat -b -r ratatui/ratatui README.md            # Number non-blank lines only
 | `-A` | `--show-all` | Equivalent to `-ET` |
 |      | `--full` | Print the whole file even past the `WIT_CAT_MAX_LINES` limit (default 500) |
 
+### ast symbols
+
+`wit ast symbols --name REGEX --source owner/repo [PATH ...]` prints the
+matching definition lines under `path:start-end` headers. The range is
+one-based and inclusive. Use an anchored name like `'^parse$'` for exact
+matches. Multiple files or directories share a single snapshot. Nested and
+overlapping lines appear once. Output stops at 64 KiB with a diagnostic on
+stderr. Narrow the paths or use `cat --lines` if a definition is too long.
+Omit `--source` for an outline or add `--json` to the outline for metadata.
+The supported languages are Rust, Python, JavaScript, TypeScript, TSX, Go,
+Java and C. Use `rg` for other languages and for references.
+
 ### rg
+
+`wit grep` is an alias for `wit rg`. Both recurse by default. Add `--heading`
+to print each path once, with `N:` for matches and `N-` for context.
 
 Search file contents (ripgrep-style). Pass the repository with `-r` / `--repo` (`owner/repo`). Use `-l` to find files, `-g` to filter by type.
 
 ```bash
+wit rg --files -g '*.rs' ratatui/ratatui src          # List paths without fetching file bodies
 wit rg 'impl Widget' -r ratatui/ratatui              # Find implementations
 wit rg -l 'struct.*Frame' -r ratatui/ratatui          # List files containing pattern
 wit rg -g '*.rs' -i 'todo' -r ratatui/ratatui         # Case-insensitive in .rs files
@@ -539,7 +579,11 @@ wit rg -l --long 'Widget' -r ratatui/ratatui           # File list with line cou
 wit rg -n 'fn render' ratatui/ratatui src/widgets      # Only under these paths (like ripgrep)
 ```
 
-Paths after the repository limit the search to those files or directories; a missing path fails with the closest real paths.
+Paths after the repository limit the search to those files or directories.
+A missing path fails with suggestions when available. The CLI now compiles
+globs once per scan for `rg` and `ast`. A slash-free glob matches the
+basename. Use `src/*.rs` for direct children, `src/**/*.rs` for descendants
+and `!*.rs` to exclude Rust files. Invalid patterns report an error.
 
 | Flag | Long | Description |
 |------|------|-------------|
@@ -555,6 +599,7 @@ Paths after the repository limit the search to those files or directories; a mis
 | `-A` | `--after-context` | Lines of context after matches |
 | `-g` | `--glob` | Glob pattern to filter files (e.g., `*.rs`) |
 | `-t` | `--type` | File type like ripgrep (`rust`, `go`, `py`, `ts`, ...); an alternative to `-g` |
+|      | `--files` | List matching paths without reading file contents. Accepts paths, `-g`, `-t`, `--ignore` and `-m` |
 | `-l` | `--files-with-matches` | Only show file names with matches |
 | `-c` | `--count` | Only show count of matches per file |
 |      | `--long` | Show file sizes alongside names (useful with `-l`) |

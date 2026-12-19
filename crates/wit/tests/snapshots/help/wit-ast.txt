@@ -15,6 +15,7 @@ Options:
 Structural search built on tree-sitter (rust, python, javascript, typescript, tsx, go, java, c). `symbols` indexes definitions with exact line ranges and nesting so you can read precisely the lines you need; `query` runs a raw tree-sitter S-expression query and prints every capture with its position.
 
 Examples:
+  wit ast symbols --source --name '^(foo|bar)$' owner/repo src/a.rs src/b.rs
   wit ast symbols ratatui/ratatui src/widgets/block.rs
   wit ast symbols ratatui/ratatui src/widgets --kind fn --name '^render'
   wit ast symbols -r ratatui/ratatui --glob '*.rs' --json
