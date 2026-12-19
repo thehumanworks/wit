@@ -2886,7 +2886,9 @@ pub fn read_file_with_ignore(
     };
 
     let object = entry.object()?;
-    let blob = object.into_blob();
+    let blob = object
+        .try_into_blob()
+        .with_context(|| format!("Not a file: {path}"))?;
     let content = blob.data.to_str()?;
 
     Ok(content.to_string())

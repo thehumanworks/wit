@@ -4,8 +4,6 @@ use super::*;
 use serde_json::{Value, json};
 use std::fmt::Write;
 
-const MAX_FILES: usize = 8;
-
 pub(super) fn request(
     owner: &str,
     name: &str,
@@ -71,7 +69,7 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("HEAD");
-        if paths.len() <= MAX_FILES
+        if paths.len() <= MAX_SCOPED_PATHS
             && paths.iter().all(|p| {
                 !p.is_empty()
                     && normalize_repo_path(p) == *p

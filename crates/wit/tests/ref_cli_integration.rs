@@ -464,3 +464,129 @@ fn run_git(args: &[&str], workdir: Option<&Path>) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn cat_ranges_preserve_order_and_share_the_pinned_commit() -> anyhow::Result<()> {
+    let fx = fixture()?;
+    let output = run_wit(
+        &fx,
+        &[
+            "cat",
+            "--ranges",
+            "--ref",
+            &fx.main_sha,
+            "owner/repo/src/lines.txt:4-",
+            "VERSION:1",
+            "./src/lines.txt:2-3",
+            "owner/repo/NEW_IN_2:1-99",
+        ],
+    )?;
+    assert_eq!(
+        stdout(&output),
+        concat!(
+            "src/lines.txt:4-5\nline4\nline5\n",
+            "VERSION:1-1\n2\n",
+            "src/lines.txt:2-3\nline2\nline3\n",
+            "NEW_IN_2:1-1\nlater\n",
+        )
+    );
+    assert_provenance(&output, &fx.main_sha, &fx.main_sha, "pinned");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr)
+            .matches("snapshot:")
+            .count(),
+        1
+    );
+
+    let branch = run_wit(
+        &fx,
+        &[
+            "cat",
+            "-nE",
+            "--ranges",
+            "-r",
+            "owner/repo",
+            "src/lines.txt:3-4",
+            "VERSION:1",
+            "--ref",
+            "feature/x",
+        ],
+    )?;
+    assert_eq!(
+        stdout(&branch),
+        "src/lines.txt:3-4\n     3  line3$\n     4  line4$\nVERSION:1-1\n     1  feature$\n"
+    );
+    assert_provenance(&branch, "refs/heads/feature/x", "", "branch");
+    Ok(())
+}
+
+#[test]
+fn cat_ranges_never_print_partial_evidence() -> anyhow::Result<()> {
+    let fx = fixture()?;
+    for (tail, expected) in [
+        ("src/lines.txt:5-2", "ends before"),
+        ("src/lines.txt:0", "expected line numbers"),
+        ("src/lines.txt:6", "has 5 lines"),
+        ("src/lines.txt", "expected PATH:START-END"),
+        ("src:1", "Not a file"),
+        ("lines.txt:2", "Did you mean: src/lines.txt?"),
+    ] {
+        let output =
+            wit_command(&fx, &["cat", "--ranges", "owner/repo", "VERSION:1", tail]).output()?;
+        assert!(!output.status.success(), "{tail}");
+        assert!(output.stdout.is_empty(), "{tail}");
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(diagnostic.contains(expected), "{tail}: {diagnostic}");
+        assert!(!diagnostic.contains("panicked"), "{tail}: {diagnostic}");
+    }
+    for flags in [["--ignore", "src/**"], ["--lines", "1-2"]] {
+        let args = [
+            "cat",
+            "--ranges",
+            "owner/repo",
+            "VERSION:1",
+            "src/lines.txt:1",
+            flags[0],
+            flags[1],
+        ];
+        let output = wit_command(&fx, &args).output()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(flags[0]) && !error.contains("snapshot:"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cat_ranges_limit_is_shared_across_requested_windows() -> anyhow::Result<()> {
+    let fx = fixture()?;
+    let args = [
+        "cat",
+        "--ranges",
+        "owner/repo",
+        "src/lines.txt:5",
+        "VERSION:1",
+        "src/lines.txt:2-3",
+    ];
+    let over = wit_command(&fx, &args)
+        .env("WIT_CAT_MAX_LINES", "3")
+        .output()?;
+    assert!(!over.status.success());
+    assert!(over.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&over.stderr).contains("--full"));
+    let fits = wit_command(&fx, &args)
+        .env("WIT_CAT_MAX_LINES", "4")
+        .output()?;
+    let full = wit_command(&fx, &args)
+        .arg("--full")
+        .env("WIT_CAT_MAX_LINES", "1")
+        .output()?;
+    assert!(fits.status.success() && full.status.success());
+    assert_eq!(stdout(&fits), stdout(&full));
+    assert!(stdout(&fits).ends_with("src/lines.txt:2-3\nline2\nline3\n"));
+    Ok(())
+}

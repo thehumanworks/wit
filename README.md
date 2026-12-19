@@ -367,7 +367,7 @@ wit cat -r ratatui/ratatui src/main.rs --ignore 'src/main.rs'   # blocked (expli
 | `cache` | `c` | Refill the disk cache (cloud pack, else GitHub clone) or pin a memory snapshot |
 | `tree` | `t` | Show the file tree of a repository (or subtree). Use -l for line counts |
 | `ls` | | List directory contents (non-recursive). Use -l for file sizes |
-| `cat` | | Print a file's contents. Use -n for line numbers |
+| `cat` | | Read a file or several line ranges from one commit |
 | `rg` | `grep` | Search file contents (ripgrep-style). Use -l to find files, -g to filter by type |
 | `sed` | | Extract or transform file content using sed scripts (POSIX-style, Rust regex) |
 | `head` | | Print the first N lines of a file (default: 10) |
@@ -528,7 +528,32 @@ wit ls -l -r ratatui/ratatui src             # With line counts and token estima
 
 ### cat
 
-Print a file's contents. Pass the repository with `-r` / `--repo` (`owner/repo`), positionally, or joined with the path (`owner/repo/PATH`). Use it when you need the whole file; to answer a question about part of a file, search with `rg -n` and read the range with `sed -n`. `-n --lines START-END` (also `START,END` or `START-`) prints one range with the file's own line numbers, which is the cheapest way to read and cite part of a file. Files longer than 500 lines print their first 500 lines and a note with the next command; `--full` prints the whole file, and `WIT_CAT_MAX_LINES` sets the limit (0 turns it off).
+After a search, pass the relevant locations to `cat --ranges` together.
+Wit resolves the commit once, reads each distinct file once and prints
+`path:start-end` headers in the requested order. Use `-n` for individual
+source line numbers. For example, compare two defaults with the code
+and test that use them.
+
+```bash
+wit cat --backend memory --ranges pallets/flask \
+  --ref 49943b5a94413a530761350f04e896f76e8d620e \
+  src/flask/app.py:228-229 src/flask/sansio/app.py:911-927 \
+  src/flask/app.py:901-907 tests/test_basic.py:1089-1097
+```
+
+Ranges are one-based and inclusive. Use `path:N` for one line and `path:N-`
+through the end. An end past EOF clips to the last line. If a file is
+unreadable or a range starts past EOF, the batch fails without printing
+partial source. The default 500-line budget covers the whole batch,
+including repeated lines. Narrow it, pass `--full` or set
+`WIT_CAT_MAX_LINES` (0 disables the limit). This controls output. GitHub
+still transfers the selected files in full. Authenticated GitHub.com reads
+group up to eight files per request and pin subsequent groups to the same
+commit. See the [range benchmark](benchmarks/navigation/README.md#follow-up-reading-several-locations-at-once).
+
+For one file, use `cat -n --lines START-END` or omit `--lines` for the file
+itself. Single-file reads print a continuation hint when truncated.
+Without `--ranges`, filenames containing colons remain literal.
 
 ```bash
 wit cat -r ratatui/ratatui Cargo.toml             # Print file
@@ -542,13 +567,15 @@ wit cat -b -r ratatui/ratatui README.md            # Number non-blank lines only
 |------|------|-------------|
 | `-r` | `--repo` | GitHub repository (`owner/repo`) |
 |      | `--ref` | Branch, tag, or full commit SHA to read instead of the default branch (alias `--branch`) |
+| `-L` | `--lines` | Select one range in one file |
+| | `--ranges` | Read one or more `path:start-end` excerpts together |
 | `-n` | `--number` | Number all output lines |
 | `-b` | `--number-nonblank` | Number non-blank lines only (overrides -n) |
 | `-s` | `--squeeze-blank` | Suppress repeated empty lines |
 | `-E` | `--show-ends` | Show `$` at end of each line |
 | `-T` | `--show-tabs` | Show TAB as `^I` |
 | `-A` | `--show-all` | Equivalent to `-ET` |
-|      | `--full` | Print the whole file even past the `WIT_CAT_MAX_LINES` limit (default 500) |
+|      | `--full` | Disable the output line limit (default 500) |
 
 ### ast symbols
 

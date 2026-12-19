@@ -156,6 +156,71 @@ The gh Python pipeline emits the same compact source format as Wit.
 For Chi and ripgrep, gh does not echo the pinned commit. Wit reports
 provenance on stderr and pays for it in the output counts.
 
+## Follow-up: reading several locations at once
+
+Once an agent has search hits, `wit cat --ranges` can read the relevant
+sections of a file, its configuration and a test in one invocation. This
+is a separate comparison against the **already improved** CLI above.
+
+```bash
+wit cat --backend memory --ranges pallets/flask \
+  --ref 49943b5a94413a530761350f04e896f76e8d620e \
+  src/flask/app.py:228-229 src/flask/sansio/app.py:911-927 \
+  src/flask/app.py:901-907 tests/test_basic.py:1089-1097
+```
+
+The four excerpts contain 35 source lines from three files. The benchmark
+compares four `cat --lines` invocations with one `cat --ranges` invocation.
+It checks every line against raw GitHub contents, verifies order and commit
+identity, and checks that the cache stays empty. It counts command strings
+and both output streams with o200k_base. It excludes help, shell setup,
+scheduling code and the independent grading reads.
+
+| Workflow | Command tokens | Output tokens | Combined | Median time |
+|---|---:|---:|---:|---:|
+| Four serial reads | 168 | 386 | 554 | 1,723 ms |
+| Four parallel reads | 168 | 386 | 554 | 477 ms |
+| One batch | 72 | 313 | 385 | 422 ms |
+
+The batch saved **31% of combined tokens**. It took 76% less time than the
+serial reads and 12% less than the parallel reads. These are seven
+order-rotated rounds on one authenticated Linux host with release binaries.
+The 55 ms difference from parallel reads is small relative to network
+variation. The batch also resolves a moving branch once, emits one commit
+and labels every excerpt. Supplying all the separate calls with the same
+full SHA here gave them the same consistency guarantee.
+
+### Agent check
+
+Three GPT‑6.2 Sol agents received the same locations and question about
+Flask's HTTP exception handling. All three correctly described the defaults,
+debug-mode behavior and the expected test exception. Both Wit agents were
+asked to consult `cat --help`. The earlier Wit agent chained four commands,
+used line numbers and redirected stderr. The updated agent used one
+`--ranges` call with path and line headers. The gh agent chose a serial
+loop with awk. These are observed choices from one trial per tool.
+
+| Tool | Evidence tokens | Help tokens | Evidence time |
+|---|---:|---:|---:|
+| Earlier Wit | 334 | 644 | 2.00 s |
+| Wit with ranges | 318 | 536 | 0.60 s |
+| gh | 486 | 0 | 3.16 s |
+
+The single trial does not establish an advantage over every gh workflow.
+In particular, gh paid no discovery cost. In separate verification, ten
+excerpts from nine Linux files matched GitHub exactly across the eight-file
+batch boundary. A test double checks that a later batch uses the first
+resolved commit even if the branch moves. The Flask output also matched
+with GitHub credentials removed, using REST.
+
+[Raw timing data](ranges.json) and [replay script](ranges.cjs). To rerun
+with the setup below, set `WIT_AFTER` to the new binary. Use the same binary
+for the individual reads or set `WIT_BEFORE` to the preceding version.
+
+```bash
+NODE_PATH="$work/node_modules" WIT_BEFORE="$WIT_AFTER" node benchmarks/navigation/ranges.cjs
+```
+
 ## Reproduce
 
 Use a Git checkout containing the baseline, Rust with Cargo, a signed-in

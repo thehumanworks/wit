@@ -22,7 +22,7 @@ For named definitions, start with `wit ast symbols --source --name '^(foo|bar)$'
 1. Discover repos: `wit search`
 2. Orient yourself with `wit tree` or `wit ls`. For paths only, use `wit rg --files -g '*.rs' owner/repo src`. On large repos, pass a directory or file to avoid a truncated root tree when signed in to GitHub.com.
 3. Find code: `wit rg -n PATTERN owner/repo` (prints `path:line:text`; add paths to narrow it, like ripgrep: `wit rg -n PATTERN owner/repo src tests/x.rs`)
-4. Read the lines around a match with their line numbers: `wit cat -n --lines START-END owner/repo PATH` (cite the numbers it prints), or `wit sed -n 'START,ENDp'`, `wit head`, `wit tail`
+4. Read multiple locations with `wit cat --ranges owner/repo src/a.rs:4-12 tests/b.rs:20-26 src/a.rs:75`. Cite the printed headers. For a single match, use `wit cat -n --lines START-END owner/repo PATH` (cite the numbers it prints), or `wit sed -n 'START,ENDp'`, `wit head`, `wit tail`
 5. Read a whole file with `wit cat` only when you are sure you need all of it. `cat` prints at most 500 lines and then the next `wit sed` command; pass `--full` for the rest.
 
 All repo-scoped commands take the repository as a positional `owner/repo`, with `-r/--repo`, or joined with the path as `owner/repo/PATH` (if both a positional and `-r` are given they must match).
@@ -196,6 +196,8 @@ wit ls -l -r ratatui/ratatui src
 ```
 
 ### cat
+
+For several locations, use `wit cat --ranges owner/repo path:N-M path:N ...` to read them at one commit. Output has a `path:start-end` header for each excerpt in request order. The 500-line limit covers the whole batch. If a range fails or the batch exceeds the limit, narrow the request before retrying.
 
 Print file contents. Use it when you need the whole file; to answer a question about part of a file, `rg -n` then `sed -n` is cheaper. `-n --lines START-END` prints one range with the file's own line numbers. Files longer than 500 lines print their first 500 lines and a note with the next command (`--full` prints everything; `WIT_CAT_MAX_LINES` sets the limit, 0 turns it off).
 

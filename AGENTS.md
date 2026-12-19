@@ -79,7 +79,7 @@ This is a Cargo workspace with several crates:
 | `cache`    | `c`   | Refill the disk cache (cloud pack, else GitHub clone) or pin a memory snapshot | `-r` / `--repo`, `--ref` (alias `--branch`), `--backend` |
 | `tree`     | `t`   | Show file tree of a repo (or subtree) | `-r` / `--repo`, `-l` (line counts + token estimates) |
 | `ls`       |       | List directory contents (non-recursive, one level) | `-r` / `--repo`, `-l` (line counts + token estimates) |
-| `cat`      |       | Print file contents (POSIX cat flags: -n, -b, -s, -E, -T, -A); prints the first 500 lines of longer files and the next `wit sed` command unless `--full` (`WIT_CAT_MAX_LINES`, 0 = off) | `-r` / `--repo` |
+| `cat`      |       | Print a file or an ordered batch of one-based line ranges at one commit. `WIT_CAT_MAX_LINES` defaults to 500 across the batch. | `-r`, `--ranges`, `--lines`, `--full`, `-n`, `-b`, `-s`, `-E`, `-T`, `-A` |
 | `rg`       | `grep` | Ripgrep-style search within a cached repo | `-r` / `--repo`, `-l`, `-g`, `-C`, `--files`, `--heading`, `--long` (sizes with `-l`) |
 | `sed`      |       | POSIX-style sed on a file from a cached repo | `-r` / `--repo`, `-n`, `-e`, `-f` |
 | `head`     |       | First N lines of a file (default: 10) | `-r` / `--repo`, `-n`, `-N` |

@@ -18,6 +18,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Maximum explicit paths for a scoped open before falling back to a full tree.
+#[cfg(feature = "http")]
+pub const MAX_SCOPED_PATHS: usize = 8;
+
 /// Default max entries accepted from a recursive GitHub tree response.
 pub const DEFAULT_MAX_TREE_ENTRIES: usize = 50_000;
 /// Default max blob size (bytes) the memory path will fetch/decode.

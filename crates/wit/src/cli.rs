@@ -1,3 +1,5 @@
+mod cat;
+
 use clap::{ArgAction, ArgGroup, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use colored::Colorize;
 use std::fs;
@@ -33,6 +35,7 @@ Examples:
   wit ast symbols --source --name '^(foo|bar)$' owner/repo src   definitions with exact ranges
   wit rg --files -g '*.py' owner/repo src                         list paths only
   wit rg -n -C 2 --heading PATTERN owner/repo src tests           search with compact context
+  wit cat --ranges owner/repo src/a.py:8-15 tests/b.py:32-40      read excerpts together
   wit cat -n --lines 80-140 owner/repo/src/main.rs                cite numbered lines
 
 Paths can be files or directories. Supply known files together for faster searches.
@@ -219,9 +222,9 @@ enum Commands {
     },
     #[command(
         name = "cat",
-        about = "Print a file's contents. Use -n for line numbers",
-        override_usage = "wit cat [OPTIONS] [REPO] <PATH>",
-        after_help = "Read a whole file only when you are sure you need all of it, such as a short config or a file you will summarize. To answer a question about part of a file, search first with `wit rg -n PATTERN owner/repo/PATH`, then read the lines around the match with `wit cat -n --lines START-END owner/repo PATH`. -n prints the file's own line numbers, so cite those.\n\nFiles longer than 500 lines print their first 500 lines and a note with the next command to run. Pass --full to print the whole file. WIT_CAT_MAX_LINES sets the limit; 0 turns it off.\n\nPass the repository as a positional `owner/repo` or with -r/--repo. If both are given they must match.\n\nExamples:\n  wit cat ratatui/ratatui Cargo.toml\n  wit cat -n -r ratatui/ratatui src/lib.rs\n  wit cat -n --lines 80-140 ratatui/ratatui src/lib.rs\n  wit cat ratatui/ratatui/Cargo.toml\n  wit cat --full ratatui/ratatui src/lib.rs\n  wit cat octocat/Hello-World README --backend memory"
+        about = "Read a file or several line ranges from one commit",
+        override_usage = "wit cat [OPTIONS] [REPO] <PATH>\n       wit cat --ranges [OPTIONS] [REPO] <PATH:START-END>...",
+        after_help = "Examples:\n  wit cat owner/repo/README.md\n  wit cat -n --lines 80-140 owner/repo src/main.rs\n  wit cat --ranges owner/repo src/main.rs:10-16 tests/cli.rs:42 src/main.rs:90-95\n\nRanges are inclusive. Use N for one line or N- through the end. --ranges prints path:start-end headers in argument order. The 500-line limit applies to the entire batch. Narrow it or use --full if it exceeds the limit. WIT_CAT_MAX_LINES sets the limit (0 disables it)."
     )]
     Cat {
         /// Repository in "owner/repo" format
@@ -235,39 +238,22 @@ enum Commands {
         #[arg(long = "refresh-cache", action = ArgAction::SetTrue, help = REFRESH_CACHE_HELP)]
         refresh_cache: bool,
 
-        /// Repository and path: `owner/repo PATH`, or just `PATH` when using -r/--repo
-        #[arg(value_name = "REPO|PATH", num_args = 1..=2)]
+        /// owner/repo and a path, or PATH:START-END operands with --ranges
+        #[arg(value_name = "REPO|PATH", num_args = 1..)]
         args: Vec<String>,
 
-        /// Number all output lines
-        #[arg(short = 'n', long = "number")]
-        number: bool,
+        /// Read several excerpts together, including repeated paths
+        #[arg(long, conflicts_with = "lines")]
+        ranges: bool,
 
-        /// Number non-blank output lines only (overrides -n)
-        #[arg(short = 'b', long = "number-nonblank")]
-        number_nonblank: bool,
+        #[command(flatten)]
+        format: cat::Format,
 
-        /// Suppress repeated empty output lines
-        #[arg(short = 's', long = "squeeze-blank")]
-        squeeze_blank: bool,
-
-        /// Display $ at end of each line
-        #[arg(short = 'E', long = "show-ends")]
-        show_ends: bool,
-
-        /// Display TAB characters as ^I
-        #[arg(short = 'T', long = "show-tabs")]
-        show_tabs: bool,
-
-        /// Equivalent to -ET (show ends and tabs)
-        #[arg(short = 'A', long = "show-all")]
-        show_all: bool,
-
-        /// Print the whole file even when it is longer than WIT_CAT_MAX_LINES (default 500)
+        /// Disable the output line limit (default 500)
         #[arg(long = "full")]
         full: bool,
 
-        /// Print only lines START-END (also START,END or START-); with -n the numbers are the file's own line numbers
+        /// Read one inclusive range (also START,END or START-)
         #[arg(short = 'L', long = "lines", value_name = "START-END", value_parser = parse_line_range)]
         lines: Option<(usize, usize)>,
 
@@ -1899,16 +1885,25 @@ async fn async_main() -> anyhow::Result<()> {
             branch,
             refresh_cache,
             args,
-            number,
-            number_nonblank,
-            squeeze_blank,
-            show_ends,
-            show_tabs,
-            show_all,
+            ranges,
+            format,
             full,
             lines,
             backend,
         } => {
+            let limit = if full { 0 } else { cat_max_lines() };
+            if ranges {
+                let batch = cat::Batch::parse(repo, args, &ignore_patterns)?;
+                return batch
+                    .run(
+                        CliSnapshotBackend::from_env_or_flag(backend.as_deref())?,
+                        branch.as_deref(),
+                        repo_cache_mode(refresh_cache),
+                        &format,
+                        limit,
+                    )
+                    .await;
+            }
             let (repo, path) = resolve_repo_and_required_path(repo, args)?;
             remember_retry_command(&argv, &repo, &path);
             let content = match CliSnapshotBackend::from_env_or_flag(backend.as_deref())
@@ -1925,13 +1920,6 @@ async fn async_main() -> anyhow::Result<()> {
                 }
             };
 
-            // -A is equivalent to -ET
-            let show_ends = show_ends || show_all;
-            let show_tabs = show_tabs || show_all;
-
-            // -b overrides -n
-            let number_lines = number && !number_nonblank;
-
             let total_lines = content.lines().count();
             let (first, last) = match lines {
                 Some((start, end)) => (start, end.min(total_lines)),
@@ -1942,49 +1930,13 @@ async fn async_main() -> anyhow::Result<()> {
                     "{path} has {total_lines} lines; --lines starts at {first}. Read the end with `wit tail -n 40 {repo} {path}`"
                 );
             }
-            let mut line_num = first - 1;
-            let mut prev_blank = false;
             let selected = (last + 1).saturating_sub(first);
-            let limit = if full { 0 } else { cat_max_lines() };
-            let shown = if limit > 0 && selected > limit {
-                limit
-            } else {
+            let shown = if limit == 0 {
                 selected
+            } else {
+                selected.min(limit)
             };
-
-            for line in content.lines().skip(first - 1).take(shown) {
-                let is_blank = line.is_empty();
-
-                // -s: squeeze multiple blank lines
-                if squeeze_blank && is_blank && prev_blank {
-                    continue;
-                }
-                prev_blank = is_blank;
-
-                // Apply transformations
-                let mut output = line.to_string();
-
-                // -T: show tabs as ^I
-                if show_tabs {
-                    output = output.replace('\t', "^I");
-                }
-
-                // -E: show $ at end of line
-                if show_ends {
-                    output.push('$');
-                }
-
-                // -n or -b: line numbering
-                if number_lines || (number_nonblank && !is_blank) {
-                    line_num += 1;
-                    println!("{:>6}  {}", line_num, output);
-                } else if number_nonblank && is_blank {
-                    // For -b, blank lines don't get numbered but still printed
-                    println!("{:>6}  {}", "", output);
-                } else {
-                    println!("{}", output);
-                }
-            }
+            format.print(first, content.lines().skip(first - 1).take(shown));
             if shown < selected {
                 let note = cat_truncation_note(
                     &repo,

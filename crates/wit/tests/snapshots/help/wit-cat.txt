@@ -1,9 +1,10 @@
-Print a file's contents. Use -n for line numbers
+Read a file or several line ranges from one commit
 
 Usage: wit cat [OPTIONS] [REPO] <PATH>
+       wit cat --ranges [OPTIONS] [REPO] <PATH:START-END>...
 
 Arguments:
-  [REPO|PATH]...  Repository and path: `owner/repo PATH`, or just `PATH` when using -r/--repo
+  [REPO|PATH]...  owner/repo and a path, or PATH:START-END operands with --ranges
 
 Options:
       --hostname <HOSTNAME>    GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
@@ -11,27 +12,21 @@ Options:
       --ignore <PATH|GLOB>     Exclude files, directories, or glob patterns (repeatable)
       --ref <REF>              Branch, tag, or full commit SHA to read (default: the repository default branch) [aliases: --branch]
       --refresh-cache          Refill the disk cache for the branch before reading (cloud pack, else GitHub clone); ignored with --backend memory
+      --ranges                 Read several excerpts together, including repeated paths
   -n, --number                 Number all output lines
   -b, --number-nonblank        Number non-blank output lines only (overrides -n)
   -s, --squeeze-blank          Suppress repeated empty output lines
   -E, --show-ends              Display $ at end of each line
   -T, --show-tabs              Display TAB characters as ^I
   -A, --show-all               Equivalent to -ET (show ends and tabs)
-      --full                   Print the whole file even when it is longer than WIT_CAT_MAX_LINES (default 500)
-  -L, --lines <START-END>      Print only lines START-END (also START,END or START-); with -n the numbers are the file's own line numbers
+      --full                   Disable the output line limit (default 500)
+  -L, --lines <START-END>      Read one inclusive range (also START,END or START-)
       --backend <disk|memory>  Snapshot backend: disk (default; local bare-repo cache filled from the shared cloud pack cache, else a GitHub clone) or memory (GitHub API into RAM, no disk writes). Overrides WIT_SNAPSHOT_BACKEND
   -h, --help                   Print help
 
-Read a whole file only when you are sure you need all of it, such as a short config or a file you will summarize. To answer a question about part of a file, search first with `wit rg -n PATTERN owner/repo/PATH`, then read the lines around the match with `wit cat -n --lines START-END owner/repo PATH`. -n prints the file's own line numbers, so cite those.
-
-Files longer than 500 lines print their first 500 lines and a note with the next command to run. Pass --full to print the whole file. WIT_CAT_MAX_LINES sets the limit; 0 turns it off.
-
-Pass the repository as a positional `owner/repo` or with -r/--repo. If both are given they must match.
-
 Examples:
-  wit cat ratatui/ratatui Cargo.toml
-  wit cat -n -r ratatui/ratatui src/lib.rs
-  wit cat -n --lines 80-140 ratatui/ratatui src/lib.rs
-  wit cat ratatui/ratatui/Cargo.toml
-  wit cat --full ratatui/ratatui src/lib.rs
-  wit cat octocat/Hello-World README --backend memory
+  wit cat owner/repo/README.md
+  wit cat -n --lines 80-140 owner/repo src/main.rs
+  wit cat --ranges owner/repo src/main.rs:10-16 tests/cli.rs:42 src/main.rs:90-95
+
+Ranges are inclusive. Use N for one line or N- through the end. --ranges prints path:start-end headers in argument order. The 500-line limit applies to the entire batch. Narrow it or use --full if it exceeds the limit. WIT_CAT_MAX_LINES sets the limit (0 disables it).
