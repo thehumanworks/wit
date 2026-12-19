@@ -1,7 +1,7 @@
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
-use wiremock::matchers::{method, query_param};
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 use wits::client::{BASE_API_ENDPOINT, GrepClient};
 use wits::types::GrepSearchResult;
@@ -69,12 +69,15 @@ async fn fetch_live_search_body(
     Some(body)
 }
 
-/// Helper: mount a mock that responds to any GET with the given body.
-/// The client constructs the full URL from `with_base_url`, so we match on
-/// query params rather than a hardcoded path — this way tests don't silently
-/// pass when the real API path changes.
+/// Keep the production API path while replacing only the origin.
+fn replay_client(server: &MockServer) -> GrepClient {
+    let endpoint = reqwest::Url::parse(BASE_API_ENDPOINT).unwrap();
+    GrepClient::with_base_url(&format!("{}{}", server.uri(), endpoint.path()))
+}
+
 async fn mount_search_mock(server: &MockServer, body: &str) {
     Mock::given(method("GET"))
+        .and(path("/api/search"))
         .and(query_param("q", ".*"))
         .respond_with(ResponseTemplate::new(200).set_body_string(body))
         .mount(server)
@@ -90,7 +93,7 @@ async fn test_repo_search_returns_results() {
 
     mount_search_mock(&mock_server, &body).await;
 
-    let client = GrepClient::with_base_url(&format!("{}/api/search2", mock_server.uri()));
+    let client = replay_client(&mock_server);
     let repos = client
         .repo_search("ratatui", None, true, ".*", false)
         .await
@@ -121,7 +124,7 @@ async fn test_repo_search_with_language_filter() {
 
     mount_search_mock(&mock_server, &body).await;
 
-    let client = GrepClient::with_base_url(&format!("{}/api/search2", mock_server.uri()));
+    let client = replay_client(&mock_server);
     let repos = client
         .repo_search("ratatui", Some("Rust"), true, ".*", false)
         .await
@@ -141,7 +144,7 @@ async fn test_repo_search_with_snippets() {
         .mount(&mock_server)
         .await;
 
-    let client = GrepClient::with_base_url(&format!("{}/api/search2", mock_server.uri()));
+    let client = replay_client(&mock_server);
     let repos = client
         .repo_search("ratatui", Some("Rust"), true, "impl Widget", true)
         .await
@@ -184,7 +187,7 @@ async fn test_empty_search_results() {
         .mount(&mock_server)
         .await;
 
-    let client = GrepClient::with_base_url(&format!("{}/api/search2", mock_server.uri()));
+    let client = replay_client(&mock_server);
     let repos = client
         .repo_search("zzz_nonexistent_repo_xyz", None, true, ".*", false)
         .await
@@ -224,7 +227,7 @@ async fn test_parse_snippet_html_structure() {
         .mount(&mock_server)
         .await;
 
-    let client = GrepClient::with_base_url(&format!("{}/api/search2", mock_server.uri()));
+    let client = replay_client(&mock_server);
     let repos = client
         .repo_search("test-org/test-repo", None, true, "impl Widget", true)
         .await
@@ -283,7 +286,7 @@ async fn smoke_test_api_returns_json() {
         .mount(&mock_server)
         .await;
 
-    let client = GrepClient::with_base_url(&format!("{}/api/search2", mock_server.uri()));
+    let client = replay_client(&mock_server);
     let repos = client
         .repo_search("tokio", Some("Rust"), true, "async", false)
         .await
@@ -352,4 +355,35 @@ fn compact_requires_snippets_before_network_access() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--compact requires --with-snippets"));
+}
+
+#[tokio::test]
+async fn http_failure_is_not_an_empty_search() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/search"))
+        .respond_with(
+            ResponseTemplate::new(429).set_body_json(serde_json::json!({"error":"rate limited"})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let error = replay_client(&server)
+        .repo_search("tokio", None, true, "async", false)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("429"), "{error}");
+}
+
+#[test]
+fn preserve_capped_hit_totals_and_gaps() {
+    let mut hit = wits::types::Hit {
+        total_matches: "100+".into(),
+        ..Default::default()
+    };
+    hit.content.snippet = r#"<table><tr data-line="1"></tr><tr data-line="4294967295"></tr><tr data-line="2"></tr></table>"#.into();
+    let snippet = GrepClient::new().parse_snippet(&hit);
+    assert_eq!(snippet.total_matches, 100);
+    assert!(snippet.total_is_lower_bound);
+    assert_eq!(snippet.lines.iter().filter(|l| l.is_jump).count(), 1);
 }

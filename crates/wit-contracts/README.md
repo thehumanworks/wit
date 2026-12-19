@@ -36,7 +36,7 @@ envelope rules in `mcp.rs`.
 | `wit skill install` | `skill::install` | Use the same canonical bytes and fixed suffix `wit-skill/SKILL.md` below the chosen root. |
 | `wit mcp` | `mcp::surface` | Select exactly one surface. Code Mode requires opt-in and the v2 host registry must have eight distinct names. |
 | `wit-mcp` | `mcp::surface` | Use the same direct or Code Mode selection as the subcommand. |
-| `wits` | `search::snippet_mode`, `search::show_line` | Compact snippets require snippet output and contain matching lines only. |
+| `wits` | `search::snippet_mode`, `search::gap`, `search::show_line` | Breaks separate non-contiguous lines. Compact snippets require snippet output and contain matching lines only. |
 | `wit_find_repositories` | `search::query`, `search::plan`, `search::page`, `lines::advance` | Keep the search prefix and bound page lookahead at GitHub's result cap. |
 | `wit_refs` | `refs::choose`, `refs::full_sha` | Qualified names cannot change namespace. Prefer a branch to a tag for ambiguous unqualified names. Only 40 hexadecimal digits qualify as a full commit ID. |
 | `wit_open` | `refs::snapshot_id`, `refs::same_commit`, `refs::reuse`, `refs::choose` | The session ID pairs the repository with its commit. A requested immutable pin and the returned commit must agree. Hexadecimal case is immaterial. |

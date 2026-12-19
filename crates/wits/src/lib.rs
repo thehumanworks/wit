@@ -62,10 +62,14 @@ pub fn print_search_results(
                     print_code_line(line, line_num_width);
                 }
 
-                if file.total_matches > file.lines.iter().filter(|l| l.has_match).count() as u32 {
+                if file.total_is_lower_bound
+                    || file.total_matches as usize
+                        > file.lines.iter().filter(|l| l.has_match).count()
+                {
+                    let suffix = if file.total_is_lower_bound { "+" } else { "" };
                     println!(
                         "       {}",
-                        format!("({} total matches in file)", file.total_matches).dimmed()
+                        format!("({}{suffix} total matches in file)", file.total_matches).dimmed()
                     );
                 }
             }

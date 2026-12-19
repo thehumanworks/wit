@@ -109,6 +109,17 @@ pub fn snippet_mode(enabled: bool, compact: bool) -> (mode: Option<bool>)
     if compact && !enabled { None } else { Some(compact) }
 }
 
+/// A visible break marks at least one omitted source line. In particular,
+/// the first line never has a break and the predecessor cannot overflow.
+pub fn gap(previous: Option<u32>, line: u32) -> (jump: bool)
+    ensures jump <==> previous.is_some() && previous.unwrap() + 1 < line,
+{
+    match previous {
+        None => false,
+        Some(n) => line.saturating_sub(n) > 1,
+    }
+}
+
 pub fn show_line(compact: bool, jump: bool, matched: bool) -> (show: bool)
     ensures
         compact ==> (show <==> !jump && matched),

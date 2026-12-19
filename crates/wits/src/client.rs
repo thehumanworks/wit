@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::types::{CodeLine, GrepSearchResult, Hit, ParsedSnippet, RepoMatch};
 
-pub const BASE_API_ENDPOINT: &str = "https://grep.app/api/search2";
+pub const BASE_API_ENDPOINT: &str = "https://grep.app/api/search";
 
 pub struct GrepClient {
     client: Client,
@@ -42,7 +42,6 @@ impl GrepClient {
         let html = Html::parse_fragment(&hit.content.snippet);
         let row_selector = Selector::parse("tr[data-line]").unwrap();
         let code_selector = Selector::parse(".highlight pre").unwrap();
-        let jump_selector = Selector::parse(".jump").unwrap();
 
         let mut lines = Vec::new();
         let mut prev_line_num: Option<u32> = None;
@@ -54,15 +53,7 @@ impl GrepClient {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
 
-            // Check for jump (non-contiguous lines)
-            let is_jump = if let Some(prev) = prev_line_num {
-                line_num > prev + 1
-            } else {
-                false
-            };
-
-            // Check if this row has a jump div (end of contiguous section)
-            let has_jump_div = row.select(&jump_selector).next().is_some();
+            let is_jump = wit_contracts::search::gap(prev_line_num, line_num);
 
             // Get code content - extract text, preserving structure
             let code_content = if let Some(pre) = row.select(&code_selector).next() {
@@ -78,7 +69,7 @@ impl GrepClient {
                 (String::new(), false)
             };
 
-            if is_jump && prev_line_num.is_some() {
+            if is_jump {
                 lines.push(CodeLine {
                     line_number: 0,
                     content: String::new(),
@@ -95,16 +86,15 @@ impl GrepClient {
             });
 
             prev_line_num = Some(line_num);
-
-            if has_jump_div {
-                // The jump will be detected by the line number gap
-            }
         }
 
+        // Large counts arrive as "100+". Keep the lower bound and its marker.
+        let total = hit.total_matches.strip_suffix('+');
         ParsedSnippet {
             path: hit.path.clone(),
             lines,
-            total_matches: hit.total_matches.parse().unwrap_or(0),
+            total_matches: total.unwrap_or(&hit.total_matches).parse().unwrap_or(0),
+            total_is_lower_bound: total.is_some(),
         }
     }
 
@@ -136,6 +126,7 @@ impl GrepClient {
             .get(url)
             .send()
             .await?
+            .error_for_status()?
             .json::<GrepSearchResult>()
             .await?;
 

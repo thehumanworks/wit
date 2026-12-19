@@ -5,9 +5,9 @@ use wits::client::GrepClient;
 
 #[derive(Parser)]
 #[command(
-    name = "wit-search",
+    name = "wits",
     about = "Search GitHub repositories via grep.app",
-    after_help = "Examples:\n  wit-search -p 'ratatui' -l 'Rust'                  # Find Rust repos named 'ratatui'\n  wit-search -p 'auth' -q 'JWT' -l 'Go' -w           # Find Go auth repos using JWT, show code\n  wit-search -p 'ratatui' -q 'impl Widget' -w -c      # Matching lines only, no context"
+    after_help = "Examples:\n  wits -p 'ratatui' -l 'Rust'                  # Find Rust repos named 'ratatui'\n  wits -p 'auth' -q 'JWT' -l 'Go' -w           # Find Go auth repos using JWT, show code\n  wits -p 'ratatui' -q 'impl Widget' -w -c      # Matching lines only, no context"
 )]
 struct SearchCli {
     /// Regex pattern to match repository names

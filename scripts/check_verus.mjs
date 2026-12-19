@@ -100,6 +100,7 @@ const wrong = {
   "refs::snapshot_id": "String::new()",
   "refs::same_commit": "a.len() == b.len()",
   "rg::windows": "Some(Vec::new())",
+  "search::gap": "previous.is_some()",
   "search::page": "Page { take: received, more: false, incomplete: false }",
   "search::plan": "None",
   "search::query": "None",

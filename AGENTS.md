@@ -30,7 +30,7 @@ This is a Cargo workspace with several crates:
 - `src/lib.rs`: Library root; re-exports `client`, `types`, `RepoListMetric`, and `print_search_results()`.
 - `src/client.rs`: grep.app HTTP client (`GrepClient`) with configurable base URL for testing.
 - `src/types.rs`: Serde response types and parsed result structs.
-- `src/bin/main.rs`: Standalone `wits` CLI binary (clap `name` may still display as `wit-search` in help text).
+- `src/bin/main.rs`: Standalone `wits` CLI binary.
 - `tests/integration.rs`: VCR integration tests using wiremock with cassette recording/replay.
 - `tests/cassettes/`: Recorded grep.app API responses (JSON fixtures).
 

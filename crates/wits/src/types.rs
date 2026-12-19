@@ -106,6 +106,8 @@ pub struct ParsedSnippet {
     pub path: String,
     pub lines: Vec<CodeLine>,
     pub total_matches: u32,
+    /// grep.app indicates capped counts with a trailing plus.
+    pub total_is_lower_bound: bool,
 }
 
 /// A repository with its match count and file matches
