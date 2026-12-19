@@ -3,29 +3,31 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-version=0.2026.12.13.c2ee748
-rust=1.100.1
+version=$(node -p "require('./scripts/verus.json').version")
+rust=$(node -p "require('./scripts/verus.json').rust")
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 
-if ! rustup run "$rust" rustc --version >/dev/null 2>&1; then
-  rustup toolchain install "$rust" --profile minimal
-fi
-export RUSTUP_TOOLCHAIN="$rust"
-
 verifier="${VERUS_BIN:-$(command -v verus || true)}"
+# Nix supplies the verifier together with its exact compiler and solver.
+# The upstream launcher uses rustup when no packaged verifier is available.
+if [ -z "${VERUS_BIN:-}" ] && command -v rustup >/dev/null 2>&1; then
+  if ! rustup run "$rust" rustc --version >/dev/null 2>&1; then
+    rustup toolchain install "$rust" --profile minimal
+  fi
+  export RUSTUP_TOOLCHAIN="$rust"
+fi
+
 if [ -z "$verifier" ]; then
+  command -v rustup >/dev/null || { echo "Use nix develop or install rustup to run Verus" >&2; exit 1; }
   case "$(uname -s)/$(uname -m)" in
-    Linux/x86_64) target=x86-linux
-      digest=89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865 ;;
-    Linux/aarch64) target=arm64-linux
-      digest=5911851bd2a2083bf4072359f14d06c57f92c31ab17237f6e75506f3d4dfc5ac ;;
-    Darwin/arm64) target=arm64-macos
-      digest=cd4dadc450ecead8bc9b52a7e14f8da43d9d38d4fc57f157a23fc06a08afa6e3 ;;
-    Darwin/x86_64) target=x86-macos
-      digest=70042d176161d91590d1fc5ba785dcc510ae02ffeec040948108c99a96d2c4ef ;;
+    Linux/x86_64) target=x86-linux ;;
+    Linux/aarch64) target=arm64-linux ;;
+    Darwin/arm64) target=arm64-macos ;;
+    Darwin/x86_64) target=x86-macos ;;
     *) echo "Set VERUS_BIN to Verus $version for this platform" >&2; exit 1 ;;
   esac
+  digest=$(node -p "require('./scripts/verus.json').sha256['$target']")
   url="https://github.com/verus-lang/verus/releases/download/release/$version/verus-$version-$target.zip"
   echo "Installing Verus $version for this check"
   curl --proto '=https' -fsSL --retry 3 "$url" -o "$work/verus.zip"

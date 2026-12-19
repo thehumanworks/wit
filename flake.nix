@@ -3,6 +3,8 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # 26.11 dropped Intel Darwin. Keep its last supported package set isolated.
+    nixpkgs-intel-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
     # Dev shell toolchain: stable Rust with the wasm32 target the
     # wit-snapshot / docs / URL API checks build for.
     rust-overlay = {
@@ -15,6 +17,7 @@
     {
       self,
       nixpkgs,
+      nixpkgs-intel-darwin,
       rust-overlay,
     }:
     let
@@ -25,7 +28,16 @@
         "x86_64-darwin"
         "aarch64-darwin"
       ];
-      forAllSystems = f: lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      pkgsFor =
+        system:
+        (if system == "x86_64-darwin" then nixpkgs-intel-darwin else nixpkgs).legacyPackages.${system};
+      forAllSystems = f: lib.genAttrs systems (system: f (pkgsFor system));
+      toolsFor =
+        pkgs:
+        import ./nix/provers.nix {
+          inherit pkgs;
+          rust-bin = rust-overlay.lib.mkRustBin { } pkgs;
+        };
       modules = import ./nix/modules.nix { inherit self; };
     in
     {
@@ -57,44 +69,61 @@
       devShells = forAllSystems (
         pkgs:
         let
-          rust-bin = rust-overlay.lib.mkRustBin { } pkgs;
-          toolchain = rust-bin.stable.latest.default.override {
-            extensions = [
-              "rust-src"
-              "rust-analyzer"
-              "clippy"
-              "rustfmt"
-            ];
-            targets = [ "wasm32-unknown-unknown" ];
-          };
+          tools = toolsFor pkgs;
+          # The benchmark validator checks this version against harness-config.json.
+          python = pkgs.python3.withPackages (ps: [
+            (ps.jsonschema.overridePythonAttrs (_: {
+              version = "4.25.1";
+              src = pkgs.fetchPypi {
+                pname = "jsonschema";
+                version = "4.25.1";
+                sha256 = "e4a9655ce0da0c0b67a085847e00a3a51449e1157f4f75e9fb5aa545e122eb85";
+              };
+            }))
+          ]);
         in
         {
           default = pkgs.mkShell {
             packages = [
-              toolchain
-              # aws-lc-sys build
+              tools.toolchain
+              tools.verus
+              tools.lean
+              python
               pkgs.cmake
               pkgs.perl
-              # runtime + script dependencies
               pkgs.git
               pkgs.ripgrep
               pkgs.curl
-              pkgs.python3
-              # showcase/url-api, services/wit-cache, sdk/typescript, docs try-it
+              pkgs.unzip
+              pkgs.zip
               pkgs.nodejs_22
-              # formal/: elan reads formal/lean-toolchain and fetches that Lean
-              pkgs.elan
+              pkgs.typescript
               pkgs.nixfmt
-            ];
-            RUST_SRC_PATH = "${toolchain}/lib/rustlib/src/rust/library";
+            ]
+            ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.tini;
+            RUST_SRC_PATH = "${tools.toolchain}/lib/rustlib/src/rust/library";
+            WIT_DEV_SHELL = "1";
+            VERUS_BIN = "${tools.verus}/bin/verus";
+            shellHook = ''
+              if root="$(git rev-parse --show-toplevel 2>/dev/null)" && [ -f "$root/scripts/install-hooks.sh" ]; then
+                bash "$root/scripts/install-hooks.sh" || exit 1
+              fi
+            '';
           };
         }
       );
 
-      checks = forAllSystems (pkgs: {
-        wit = self.packages.${pkgs.stdenv.hostPlatform.system}.wit;
-        devShell = self.devShells.${pkgs.stdenv.hostPlatform.system}.default;
-      });
+      checks = forAllSystems (
+        pkgs:
+        {
+          wit = self.packages.${pkgs.stdenv.hostPlatform.system}.wit;
+          devShell = self.devShells.${pkgs.stdenv.hostPlatform.system}.default;
+        }
+        // import ./nix/checks.nix {
+          inherit pkgs;
+          tools = toolsFor pkgs;
+        }
+      );
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };

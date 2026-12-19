@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Workflow expressions below are deliberately literal.
+# shellcheck disable=SC2016
 set -euo pipefail
 
 release_workflow=".github/workflows/release.yml"
@@ -155,12 +157,18 @@ assert_contains "$release_workflow" 'dist/wit_snapshot.wasm' \
   "release workflow must attach wit_snapshot.wasm to the GitHub release"
 assert_contains "$release_workflow" 'needs:'$'\n''      - build'$'\n''      - build-wasm' \
   "publish release must still list needs for native build and build-wasm"
-assert_contains "$release_workflow" 'if: ${{ !cancelled() && needs.build-wasm.result == '\''success'\'' }}' \
-  "publish job must run when build-wasm succeeds so its completeness gate can name missing native archives"
+assert_contains "$release_workflow" "needs.build-wasm.result == 'success' && needs.verification.result == 'success'" \
+  "publishing requires a verified tag and successful wasm build"
+assert_contains "$release_workflow" '.#checks.x86_64-linux.{verus,lean,tests,policy}' \
+  "the versioned commit must pass proofs and tests before advancing main"
+assert_contains "$ci_workflow" $'auto-tag:\n    needs: verification' \
+  "auto-tag must wait for required verification"
+assert_not_contains ".github/workflows/auto-tag.yml" 'git push origin main' \
+  "auto-tag must not publish an unchecked version bump to main"
 assert_contains "$release_workflow" 'if: ${{ !cancelled() && needs.release.result == '\''success'\'' }}' \
   "npm publish must run when the GitHub release job succeeds even if a native matrix cell is red"
-assert_contains "$release_workflow" 'if-no-files-found: ignore' \
-  "artifact download must not fail first, so the completeness gate reports every missing archive"
+assert_not_contains "$release_workflow" 'if-no-files-found: ignore' \
+  "download-artifact does not support if-no-files-found"
 assert_not_contains "$release_workflow" 'needs.build.result' \
   "publish must not gate on needs.build.result (the completeness gate reports missing archives by name instead)"
 assert_contains "$ci_workflow" 'cargo build -p wit-snapshot --release --target wasm32-unknown-unknown --no-default-features' \
@@ -177,10 +185,14 @@ assert_contains "$npm_workflow" '[ "${actual}" = "wit ${{ needs.publish.outputs.
   "npm smoke (Unix) must check that wit --version prints the npm version"
 assert_contains "$npm_workflow" 'if ($actual -ne "wit ${{ needs.publish.outputs.version }}")' \
   "npm smoke (Windows) must check that wit --version prints the npm version"
-assert_contains "$ci_workflow" 'run: bash scripts/check_cli_help.sh' \
-  "CI must run the wit --help / --version drift guard"
+assert_contains "$ci_workflow" 'scripts/verify.py --check' \
+  "CI must execute the selected checks"
+assert_contains "scripts/verify.py" 'script("cli_help")' \
+  "verification must include the help and version drift guard"
 
 target_count="$(grep -c '"id":' "$npm_targets")"
 [ "$target_count" -eq 6 ] || fail "npm targets must contain exactly six release targets"
 
 node --test scripts/npm/build-packages.test.mjs
+
+bash scripts/release/advance-main.test.sh

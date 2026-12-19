@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if ! cargo test -q -p wit --test cli_help; then
+if ! cargo test --locked -q -p wit --test cli_help; then
   echo "error: wit --help / --version drifted. If the help change is intended, run" >&2
   echo "  WIT_UPDATE_HELP_SNAPSHOTS=1 cargo test -p wit --test cli_help" >&2
   echo "review the snapshot diff, update README.md / AGENTS.md, and run bash scripts/check_formal.sh" >&2

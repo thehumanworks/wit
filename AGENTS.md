@@ -67,7 +67,7 @@ This is a Cargo workspace with several crates:
 ### `flake.nix` + `nix/` — Nix packaging and dev shell
 - `nix/package.nix`: `buildRustPackage` for `wit` + `wit-mcp` (version from `crates/wit/Cargo.toml`, deps from `Cargo.lock`, so no hashes to bump); wraps both with `git` on `PATH`; `defaultCacheUrl` override bakes `WIT_DEFAULT_CACHE_URL`.
 - `nix/modules.nix`: `nixosModules.default` / `homeManagerModules.default` (`programs.wit.{enable,package,cacheUrl}`).
-- `flake.nix`: `packages.{wit,default}`, `apps.{default,wit-mcp}`, `overlays.default`, `devShells.default` (rust-overlay stable + wasm32, cmake, Node 22, elan), `checks`, `formatter` (nixfmt). CI: `.github/workflows/nix.yml`. A new native build dependency (C library, build tool) goes into `nix/package.nix` `nativeBuildInputs`/`buildInputs`.
+- `flake.nix`: `packages.{wit,default}`, `apps.{default,wit-mcp}`, `overlays.default`, `devShells.default` (Rust + wasm32, Verus, Lean, cmake, Node 22, TypeScript, Python), `checks`, `formatter` (nixfmt). `nix/checks.nix` builds the workspace and hook tests and both proof suites. `.github/workflows/ci.yml` calls `.github/workflows/nix.yml`. A new native build dependency (C library, build tool) goes into `nix/package.nix` `nativeBuildInputs`/`buildInputs`.
 
 ### Top-level
 - `tasks/`: Task/planning files (e.g., `sed.txt`).
@@ -98,7 +98,7 @@ Top-level: `wit --version` / `-V` prints the `crates/wit` crate version. Repo-re
 ## Build, Test, and Development Commands
 
 - `cargo build --workspace`: Compile all crates.
-- `nix develop`: Enter the reproducible dev shell; `nix build` / `nix flake check`: build the Nix package (`result/bin/wit`).
+- `nix develop`: Enter the dev shell and install the pre-commit hook. `nix build` builds the package. `nix flake check -L` also runs proofs and tests.
 - `cargo run -p wit -- search -p "ratatui" -l "Rust" --limit 20`: Run the wit CLI from source.
 - `cargo run -p wits -- -p "ratatui" -l "Rust"`: Run the standalone `wits` search CLI (grep.app only).
 - `cargo install --path crates/wit`: Install `wit` locally from the working tree.
@@ -165,6 +165,6 @@ Top-level: `wit --version` / `-V` prints the `crates/wit` crate version. Repo-re
 
 - Prefer `rg` / `rg --files` for repo search while working on changes.
 - Keep patches focused and avoid committing generated artifacts under `target/`.
-- Before handing off, run `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `bash scripts/check_cli_help.sh`, `bash scripts/check_wit_search_migration.sh`, `bash scripts/check_wit_snapshot_wasm.sh`, `bash scripts/check_docs_site.sh`, `bash scripts/check_url_api_deploy_workflow.sh`, `bash scripts/check_cache_worker.sh`, `bash scripts/check_formal.sh`, and `bash scripts/check_verus.sh`. When `showcase/url-api` or `sdk/` changed, also run `(cd showcase/url-api && npm run check)`, `(cd sdk/typescript && npm run check)`, and `(cd sdk/python && python3 -m unittest discover -s tests)`.
+- Run `nix develop` in a new clone. Stage the intended files, check `python3 scripts/verify.py --plan` and run `git hook run pre-commit` before handing off. The hook runs automatically at commit. Never skip failed checks. Keep `scripts/verify.py`, `scripts/test_verify.py` and the file inputs in `nix/checks.nix` in sync when adding a proof input, command, or test suite. See [verification](docs/verification.md).
 - URL API error messages pass through `scrubSecrets`, which redacts anything after the words `token` or `Bearer`; phrase messages as "credentials" / "Authorization header" so guidance stays readable (tests assert no `[REDACTED]`).
 - The `sed` subcommand aims for broad POSIX coverage; update tests and docs alongside behavior changes.

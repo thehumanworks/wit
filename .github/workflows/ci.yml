@@ -2,155 +2,102 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'verify/**']
   pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  rust:
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      selection: ${{ steps.select.outputs.selection }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # For PRs HEAD is the proposed merge, so the base-to-HEAD comparison
+      # includes every commit and the merge result. Preflight refs and
+      # workflow_dispatch always exercise the complete suite.
+      - id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || (github.ref == 'refs/heads/main' && github.event.before) || '' }}
+        run: python3 -B scripts/verify.py --base "$BASE" --ci-plan >> "$GITHUB_OUTPUT"
 
+  checks:
+    needs: plan
+    name: Check ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(needs.plan.outputs.selection).checks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
+        if: contains(fromJSON('["rust", "wits", "help", "docs", "wasm", "url"]'), matrix.check)
         with:
           components: rustfmt, clippy
-
-      - uses: actions/setup-node@v4
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-python@v5
+        if: matrix.check == 'benchmark' || matrix.check == 'python'
         with:
-          node-version: "22"
-
+          python-version: "3.12"
+      - name: Install the benchmark validator
+        if: matrix.check == 'benchmark'
+        run: python3 -m pip install -r benchmarks/codemode/requirements.lock
       - name: Install pinned TypeScript compiler
+        if: matrix.check == 'types' || matrix.check == 'typescript'
         run: npm install --global typescript@7.0.2
-
-      - name: rustfmt
-        run: cargo fmt --all -- --check
-
-      - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: tests
-        # Bound wall time so a stuck stdio child cannot hold the job for hours.
-        run: timeout 25m cargo test --workspace
-
-      - name: wit --help / --version drift guard
-        run: bash scripts/check_cli_help.sh
-
-      - name: Code Mode declaration type check
-        run: bash scripts/check_codemode_types.sh
-
-      - name: wit search migration guard
-        run: bash scripts/check_wit_search_migration.sh
-
-      - name: wit-snapshot wasm32 fetch client
-        run: bash scripts/check_wit_snapshot_wasm.sh
-
-      - name: release workflow guard
-        run: bash scripts/check_release_workflows.sh
-
-      - name: url-api Cloudflare deploy workflow guard
-        run: bash scripts/check_url_api_deploy_workflow.sh
-
-      - name: wit-cache worker guard and tests
-        run: bash scripts/check_cache_worker.sh
-
-  verus:
-    name: Verus command contracts
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Prove command semantics and reject incorrect implementations
-        run: bash scripts/check_verus.sh
-
-  formal:
-    name: Lean proofs (formal/)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
       - name: Cache the pinned Lean toolchain
+        if: matrix.check == 'lean'
         uses: actions/cache@v4
         with:
           path: ~/.elan
           key: elan-${{ hashFiles('formal/lean-toolchain') }}
+      - run: python3 -B scripts/verify.py --check "${{ matrix.check }}"
 
-      - name: Constants drift, forbidden constructs, build, and axioms
-        run: bash scripts/check_formal.sh
+  nix:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selection).required, 'nix')
+    uses: ./.github/workflows/nix.yml
 
-  docs-site:
-    name: docs try-it site
+  # This stable check is the branch protection target. It runs even when
+  # planning fails or a required job is cancelled or skipped.
+  verification:
+    name: Required verification
+    if: always()
+    needs: [plan, checks, nix, wit-snapshot-wasm, cancellation-platforms, mcp-behavior-platforms, release-targets]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 -B scripts/verify.py --require-success
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: docs try-it parser, formatters, and wasm smoke
-        run: bash scripts/check_docs_site.sh
-
-  url-api:
-    name: url-api host tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Build the wasm the host tests instantiate
-        working-directory: showcase/url-api
-        run: npm run build:wasm
-
-      - name: Sync public/lib and run host tests
-        working-directory: showcase/url-api
-        run: npm run check
-
-      - name: public/lib must match lib (committed copy for Pages Git builds)
-        run: git diff --exit-code -- showcase/url-api/public/lib
-
-  sdks:
-    name: SDK tests (typescript, python)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install pinned TypeScript compiler
-        run: npm install --global typescript@7.0.2
-
-      - name: TypeScript SDK type check and tests
-        working-directory: sdk/typescript
-        run: npm run check
-
-      - name: Python SDK tests
-        working-directory: sdk/python
-        run: python -m unittest discover -s tests -v
+  auto-tag:
+    needs: verification
+    if: ${{ !cancelled() && needs.verification.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: write
+      actions: write
+    uses: ./.github/workflows/auto-tag.yml
 
   wit-snapshot-wasm:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selection).required, 'wit-snapshot-wasm')
     name: wit_snapshot.wasm (release)
     runs-on: ubuntu-latest
     steps:
@@ -191,6 +138,8 @@ jobs:
           if-no-files-found: error
 
   cancellation-platforms:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selection).required, 'cancellation-platforms')
     name: cancellation (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -213,6 +162,8 @@ jobs:
         run: cargo test -p wit --test mcp_stdio stdio_cancel_notification_stops_dynamic_route_git_work
 
   mcp-behavior-platforms:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selection).required, 'mcp-behavior-platforms')
     name: MCP behavior (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -234,6 +185,8 @@ jobs:
         run: cargo test -p wit-quickjs-spike --test containment
 
   release-targets:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selection).required, 'release-targets')
     name: package ${{ matrix.target }}
     strategy:
       fail-fast: false

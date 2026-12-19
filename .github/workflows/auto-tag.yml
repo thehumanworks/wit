@@ -1,10 +1,8 @@
 name: auto-tag
 
+# The CI workflow calls this only after verification of the exact main SHA.
 on:
-  push:
-    branches:
-      - main
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   actions: write
@@ -50,7 +48,11 @@ jobs:
             echo "Auto-tag attempt ${attempt}/${max_attempts}"
 
             git fetch origin main --tags
-            git checkout -B main origin/main
+            if [[ $(git rev-parse origin/main) != "$GITHUB_SHA" ]]; then
+              echo "main moved during verification. The newer push has its own checks."
+              exit 0
+            fi
+            git checkout --detach "$GITHUB_SHA"
 
             latest_tag="$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
             if [ -z "${latest_tag}" ]; then
@@ -85,14 +87,16 @@ jobs:
               -m "Automated version bump and release tag for a push to main."
             git tag "${tag}"
 
-            if git push origin main "${tag}"; then
+            # The version bump is a new commit. Its tag is the input to
+            # verification, never a way around the required check on main.
+            if git push origin "${tag}"; then
               echo "Published ${tag}"
-              gh workflow run release --ref "${tag}"
+              gh workflow run release --ref "${tag}" -f advance_main=true
               echo "Dispatched release workflow for ${tag}"
               exit 0
             fi
 
-            echo "Push failed (likely non-fast-forward); retrying."
+            echo "Tag push failed. Retrying."
             git tag -d "${tag}" || true
             sleep 2
           done

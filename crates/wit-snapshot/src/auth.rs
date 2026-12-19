@@ -155,7 +155,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let gh = dir.path().join("gh");
-        std::fs::write(&gh, "#!/bin/sh\n/bin/sleep 4 &\nprintf synthetic\n").unwrap();
+        std::fs::write(&gh, "#!/bin/sh\nsleep 4 &\nprintf synthetic\n").unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
         let start = std::time::Instant::now();
         assert!(cached_token("git.example", &gh).is_none());
@@ -167,7 +167,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let gh = dir.path().join("gh");
-        std::fs::write(&gh, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        std::fs::write(&gh, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
         let start = std::time::Instant::now();
         assert!(cached_token("git.example", &gh).is_none());

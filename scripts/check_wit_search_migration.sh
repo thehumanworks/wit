@@ -5,12 +5,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-status=0
-
-if rg -n 'GrepClient::new|repo_search\(|https://grep\.app|/api/search2' crates/wit/src >/dev/null 2>&1; then
+# grep returns 1 for no matches. Missing tools and read failures must fail CI.
+if grep -rnE 'GrepClient::new|repo_search\(|https://grep\.app|/api/search2' crates/wit/src; then
   echo "error: grep.app wiring must not appear anywhere under crates/wit/src." >&2
-  rg -n 'GrepClient::new|repo_search\(|https://grep\.app|/api/search2' crates/wit/src >&2 || true
-  status=1
+  exit 1
+else
+  status=$?
+  [[ $status == 1 ]] || exit "$status"
 fi
-
-exit "$status"

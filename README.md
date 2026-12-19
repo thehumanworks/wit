@@ -94,7 +94,7 @@ To also fetch the release wasm module (`wit_snapshot.wasm`), set in mise config:
 "github:thehumanworks/wit" = { version = "latest", additional_asset_patterns = ["wit_snapshot.wasm"] }
 ```
 
-CI uploads `wit_snapshot.wasm` on every green main/PR run; semver tags attach it to the GitHub release (and list it in `wit-checksums.txt`).
+CI uploads `wit_snapshot.wasm` when snapshot or workspace inputs change. Semver tags attach it to the GitHub release and list it in `wit-checksums.txt`.
 
 ### Install from source
 
@@ -126,7 +126,23 @@ In a flake-based NixOS or Home Manager configuration, add the input and enable t
 
 Or use the package directly: `environment.systemPackages = [ inputs.wit.packages.${pkgs.system}.default ];`, or apply `wit.overlays.default` to get `pkgs.wit`. `pkgs.wit.override { defaultCacheUrl = ""; }` builds a binary with the shared cloud cache off by default (`WIT_DEFAULT_CACHE_URL`).
 
-For development, `nix develop` gives the pinned toolchain for every check in this repo: stable Rust with `wasm32-unknown-unknown`, clippy, rustfmt, rust-analyzer, cmake, Node.js 22, and elan for `formal/`.
+### Verify a change
+
+Run `nix develop` once in each clone. This installs the repository's pre-commit
+hook and provides the pinned Rust, Verus, Lean, Node.js and Python tools.
+The hook tests an isolated copy of the Git index. Your unstaged changes stay
+in place. A failed command or a missing tool blocks the commit.
+
+```bash
+python3 scripts/verify.py --plan  # Preview checks for the staged paths
+git hook run pre-commit           # Check the staged snapshot now
+nix flake check -L                # Build both proofs, workspace tests, hook tests and package
+```
+
+A CLI edit runs Verus and the Rust tests. An edit to a modeled cache value
+also runs Lean. A Python SDK edit runs the hook and Python tests alone.
+[Verification and release checks](docs/verification.md) explains the selection
+rules, non-Nix setup and required GitHub check.
 
 ## Quick Start
 

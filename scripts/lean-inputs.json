@@ -1,0 +1,14 @@
+[
+  "formal/",
+  "scripts/check_formal.sh",
+  "scripts/gen_formal_constants.mjs",
+  "services/wit-cache/",
+  ".github/workflows/cache-worker-deploy.yml",
+  "crates/wit/src/cli.rs",
+  "crates/wit/src/gitops/",
+  "crates/wit/src/snapshot/",
+  "crates/wit-snapshot/src/memory.rs",
+  "crates/wit-snapshot/src/memory/",
+  "crates/wit-contracts/src/cache.rs",
+  "crates/wit-contracts/src/refs.rs"
+]

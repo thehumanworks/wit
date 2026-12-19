@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Check the proposed commit, including newly added files and partial hunks.
+# Never stash, rewrite the user's files or let untracked files satisfy tests.
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+tree=$(git write-tree)
+git diff --cached --no-renames --name-only -z --no-ext-diff >"$tmp/paths"
+mkdir "$tmp/src"
+git checkout-index --all --ignore-skip-worktree-bits --prefix="$tmp/src/"
+# Reuse dependencies across commits, but never let a partial commit's
+# binaries replace those built from the developer's working copy.
+target=${CARGO_TARGET_DIR:-$PWD/target}/wit-checks
+mkdir -p "$target"
+target=$(cd "$target" && pwd -P)
+local_vars=$(git rev-parse --local-env-vars)
+(
+  # Git exports GIT_INDEX_FILE (including alternate indexes for commit -o).
+  # Child Git processes in the test suite must operate on their own repos.
+  while IFS= read -r var; do unset "$var"; done <<< "$local_vars"
+  export CARGO_TARGET_DIR="$target"
+  cd "$tmp/src"
+  if [[ -z "${WIT_DEV_SHELL:-}" ]] && command -v nix >/dev/null; then
+    exec nix develop --no-update-lock-file "path:$PWD" --command python3 -B scripts/verify.py --paths "$tmp/paths"
+  fi
+  exec python3 -B scripts/verify.py --paths "$tmp/paths"
+)
+if [[ $(git write-tree) != "$tree" ]]; then
+  echo 'wit: the staged tree changed during verification. Review the index and retry.' >&2
+  exit 1
+fi

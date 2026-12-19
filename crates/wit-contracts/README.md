@@ -5,7 +5,12 @@ and proofs. Verus checks the same function bodies, including arithmetic safety,
 indexing, loop invariants and termination. Each public function accepts every
 value of its input types. Invalid input must be handled in the function.
 
-Run `bash scripts/check_verus.sh` from the repository root. It needs Rustup,
+The [pre-commit hook and CI](../../docs/verification.md) run this check for
+changes to the Rust workspace. To run it in isolation, use
+`nix build --no-link -L .#checks.x86_64-linux.verus` with your system name,
+or `bash scripts/check_verus.sh` from the repository root.
+
+Outside the Nix shell, the bootstrap script needs Rustup,
 Node.js, curl and unzip. It installs Rust 1.100.1 if missing and uses Verus
 `0.2026.12.13.c2ee748` from `VERUS_BIN` or PATH. If neither is set, it downloads
 and checksum-checks the pinned release into a temporary directory on Linux or

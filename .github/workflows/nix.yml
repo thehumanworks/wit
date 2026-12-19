@@ -1,25 +1,11 @@
 name: Nix
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - flake.nix
-      - flake.lock
-      - nix/**
-      - Cargo.toml
-      - Cargo.lock
-      - crates/**
-      - .github/workflows/nix.yml
-  pull_request:
-    paths:
-      - flake.nix
-      - flake.lock
-      - nix/**
-      - Cargo.toml
-      - Cargo.lock
-      - crates/**
-      - .github/workflows/nix.yml
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   flake:
@@ -34,11 +20,15 @@ jobs:
 
       - uses: cachix/install-nix-action@v31
 
-      - name: nix fmt (check)
-        run: nix fmt -- --check flake.nix nix/*.nix
+      - name: Check formatting and evaluate all four platforms
+        if: runner.os == 'Linux'
+        run: python3 -B scripts/verify.py --check nix
 
-      - name: nix flake check (package + dev shell)
-        run: nix flake check -L
+      - name: nix flake check (proofs, tests, package and shell)
+        run: nix flake check --no-update-lock-file -L
+
+      - name: Enter the shell and run its installed hook
+        run: nix develop --no-update-lock-file -c git hook run pre-commit
 
       - name: Installed wit runs
         run: |

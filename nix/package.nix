@@ -55,8 +55,8 @@ rustPlatform.buildRustPackage {
   ];
   dontUseCmakeConfigure = true;
 
-  # The workspace tests need network access, a writable git config, and
-  # sibling worker binaries; they run in CI with `cargo test --workspace`.
+  # The cancellation and worker tests need debug builds. nix/checks.nix
+  # runs them in the mandatory workspace test derivation.
   doCheck = false;
 
   # The disk backend shells out to `git` (cloud pack verification and the

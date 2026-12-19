@@ -32,18 +32,25 @@ else
 fi
 
 # Comments may mention these words; code may not.
-forbidden='\b(sorry|admit|axiom|native_decide|implemented_by|extern|unsafe|opaque|skipKernelTC)\b'
+files=$(find "$formal" -name '*.lean' -not -path '*/.lake/*' | sort)
 while IFS= read -r file; do
-  hits="$(perl -0777 -pe 's{/-.*?-/}{}gs; s{--[^\n]*}{}g' "$file" | grep -nE "$forbidden" || true)"
-  [ -z "$hits" ] || fail "$file uses a forbidden construct:
-$hits"
-done < <(find "$formal" -name '*.lean' -not -path '*/.lake/*' | sort)
+  perl -0777 -ne '
+    s{/-.*?-/}{}gs;
+    s{--[^\n]*}{}g;
+    die "$ARGV uses forbidden construct $1\n"
+      if /\b(sorry|admit|axiom|native_decide|implemented_by|extern|unsafe|opaque|skipKernelTC)\b/;
+  ' "$file"
+done <<< "$files"
 
-export PATH="$HOME/.elan/bin:$PATH"
+export PATH="$PATH:$HOME/.elan/bin"
 if ! command -v lake >/dev/null 2>&1; then
   curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh |
     sh -s -- -y --default-toolchain none --no-modify-path
 fi
+
+version=$(cat "$formal/lean-toolchain")
+actual=$(cd "$formal" && lake env lean --version)
+[[ "$actual" == "Lean (version ${version##*:v},"* ]] || fail "expected $version, got $actual"
 
 (cd "$formal" && lake build)
 
@@ -52,7 +59,8 @@ probe="$formal/.lake/AxiomProbe.lean"
 mkdir -p "$formal/.lake"
 {
   echo "import Wit"
-  for file in $(find "$formal/Wit" -name '*.lean' | sort); do
+  while IFS= read -r file; do
+    [[ $file == "$formal/Wit/"* ]] || continue
     awk '
       /^namespace / { ns = $2 }
       /^end / && $2 == ns { ns = "" }
@@ -60,18 +68,26 @@ mkdir -p "$formal/.lake"
         for (i = 1; i < NF; i++) if ($i == "theorem") { print "#print axioms " ns "." $(i + 1); break }
       }
     ' "$file"
-  done
+  done <<< "$files"
 } >"$probe"
 count="$(grep -c '^#print axioms' "$probe")"
 [ "$count" -gt 0 ] || fail "found no theorems to check"
 report="$(cd "$formal" && lake env lean .lake/AxiomProbe.lean 2>&1)" || fail "axiom probe failed:
 $report"
-bad="$(printf '%s\n' "$report" | grep -E 'depends on axioms' |
-  sed -E 's/.*depends on axioms: \[(.*)\]/\1/' | tr ',' '\n' | sed 's/^ *//' |
-  grep -vxE 'propext|Classical\.choice|Quot\.sound' || true)"
-[ -z "$bad" ] || fail "theorems depend on non-standard axioms: $(echo "$bad" | sort -u | tr '\n' ' ')"
-if printf '%s\n' "$report" | grep -qE 'error|unknown'; then
-  fail "axiom probe reported errors:
+# Refuse empty or partial output, even when the tool returned status zero.
+printf '%s\n' "$report" | awk -v expected="$count" '
+  / does not depend on any axioms$/ { seen++; next }
+  / depends on axioms: \[.*\]$/ {
+    seen++
+    sub(/^.* depends on axioms: \[/, "")
+    sub(/\]$/, "")
+    n = split($0, axioms, /, */)
+    for (i = 1; i <= n; i++)
+      if (axioms[i] !~ /^(propext|Classical\.choice|Quot\.sound)$/) exit 1
+    next
+  }
+  /error|unknown/ { exit 1 }
+  END { if (seen != expected) exit 1 }
+' || fail "incomplete axiom report or non-standard axioms:
 $report"
-fi
 echo "formal proofs checked: $count theorems, standard axioms only, constants match the sources"

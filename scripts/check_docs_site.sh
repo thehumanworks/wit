@@ -96,31 +96,14 @@ if ! grep -Fq 'outline-offset: 2px' <<<"$chip_fv"; then
   exit 1
 fi
 
-# Stage the same module the published host fetches first (same-origin).
-# Local cargo output is a build input only — not a live Pages candidate.
-same_origin="$root/docs/try/wit_snapshot.wasm"
-has_search_export() {
-  # grep the file directly: `strings | grep -q` dies with SIGPIPE under pipefail
-  # even when the export name is present, and then this script always rebuilds.
-  [[ -f "$1" ]] && grep -Faql wit_snapshot_search_repositories "$1"
-}
-if ! has_search_export "$same_origin"; then
-  release_wasm="$root/target/wasm32-unknown-unknown/release/wit_snapshot.wasm"
-  debug_wasm="$root/target/wasm32-unknown-unknown/debug/wit_snapshot.wasm"
-  if has_search_export "$release_wasm"; then
-    cp "$release_wasm" "$same_origin"
-  elif has_search_export "$debug_wasm"; then
-    cp "$debug_wasm" "$same_origin"
-  else
-    # Without rustup (e.g. the Nix dev shell) the toolchain already ships the target.
-    if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -qx 'wasm32-unknown-unknown'; then
-      rustup target add wasm32-unknown-unknown
-    fi
-    echo "==> build wit-snapshot wasm for docs smoke"
-    cargo build -p wit-snapshot --target wasm32-unknown-unknown --no-default-features
-    cp "$debug_wasm" "$same_origin"
-  fi
+# Cargo decides freshness. A cached module with the right export name may
+# have been built from a different commit or from unstaged source.
+if command -v rustup >/dev/null 2>&1 && ! rustup target list --installed | grep -qx 'wasm32-unknown-unknown'; then
+  rustup target add wasm32-unknown-unknown
 fi
+cargo build --locked -p wit-snapshot --target wasm32-unknown-unknown --no-default-features
+cp "${CARGO_TARGET_DIR:-$root/target}/wasm32-unknown-unknown/debug/wit_snapshot.wasm" \
+  "$root/docs/try/wit_snapshot.wasm"
 
 echo "==> docs try-it wasm smoke (demo/repo reads + cassette search)"
 node "$root/docs/try/smoke.mjs"

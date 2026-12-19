@@ -97,7 +97,7 @@ function updatePackageVersion(contents, version) {
 
   lines[metadata.versionLine] = `version = "${version}"`;
   return {
-    updatedContents: `${lines.join("\n")}\n`,
+    updatedContents: lines.join("\n"),
     packageName: metadata.packageName,
   };
 }
@@ -156,7 +156,7 @@ function updateLockVersion(cargoLockContents, packageName, version) {
   const target =
     candidates.find((candidate) => candidate.hasSource === false) ?? candidates[0];
   lines[target.versionLine] = `version = "${version}"`;
-  return `${lines.join("\n")}\n`;
+  return lines.join("\n");
 }
 
 async function main() {
