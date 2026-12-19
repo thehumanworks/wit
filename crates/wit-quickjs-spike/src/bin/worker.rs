@@ -429,6 +429,7 @@ async fn execute_script(request: &ExecuteRequest, rpc: HostRpc) -> Result<Value>
             } else {
                 CODEMODE_PRELUDE.replace("/* TEST_HOST_CALL */", "")
             };
+            let prelude = prelude.replace("/* WIT_METHODS */", CODE_METHODS);
             if let Err(error) = ctx.eval::<(), _>(prelude) {
                 eprintln!(
                     "Code Mode prelude failed: {error}; caught={:?}",
@@ -480,6 +481,10 @@ fn decode_execution_envelope(json: &str, max_result_bytes: usize) -> Result<Valu
     bail!("{message}")
 }
 
+/// Generated from wit::operation_registry. The worker only embeds fixed
+/// host method names and their help, never caller-supplied bindings.
+pub const CODE_METHODS: &str = include_str!("../codemode.methods.json");
+
 const CODEMODE_PRELUDE: &str = r#"
 (() => {
 const __bridge = globalThis.__hostCallJson;
@@ -513,50 +518,10 @@ const __hostOperation = async (operation, input) => {
   }
 };
 /* TEST_HOST_CALL */
-const __helpEntries = Object.freeze([
-  Object.freeze({
-    name: "findRepositories",
-    signature: "findRepositories({ pattern?, lang?, query?, cursor?, max_items?, max_bytes? })",
-    description: "Find GitHub repositories when owner/repo is unknown.",
-    example: "await codemode.wit.findRepositories({ pattern: 'ratatuizilla', max_items: 5 })"
-  }),
-  Object.freeze({
-    name: "refs",
-    signature: "refs({ repo, ref?, cursor?, max_items?, max_bytes? })",
-    description: "List or resolve repository branches, tags, and commits before open().",
-    example: "await codemode.wit.refs({ repo: 'owner/repo', max_items: 20 })"
-  }),
-  Object.freeze({
-    name: "open",
-    signature: "open({ repo, ref?, freshness? })",
-    description: "Open an immutable snapshot and reuse its snapshot_id.",
-    example: "await codemode.wit.open({ repo: 'owner/repo' })"
-  }),
-  Object.freeze({
-    name: "list",
-    signature: "list({ snapshot_id, path?, depth?, format?: 'structured' | 'paths', cursor?, max_items?, max_bytes? })",
-    description: "List bounded repository structure; format: 'paths' removes repeated entry metadata.",
-    example: "await codemode.wit.list({ snapshot_id, path: 'src', depth: 2, format: 'paths' })"
-  }),
-  Object.freeze({
-    name: "searchCode",
-    signature: "searchCode({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, context_lines?, cursor?, max_results?, max_bytes? })",
-    description: "Regex-search one snapshot with optional include, prefix, and exclude path filters.",
-    example: "await codemode.wit.searchCode({ snapshot_id, queries: ['pub struct'], path_prefix: 'src', exclude: ['**/tests/**'] })"
-  }),
-  Object.freeze({
-    name: "read",
-    signature: "read({ snapshot_id, path, start_line?, end_line?, format?: 'text' | 'lines' | 'structured', cursor?, max_lines?, max_bytes? })",
-    description: "Read a line range. Code Mode defaults to compact text; use lines for numbered pairs or structured for per-line provenance.",
-    example: "await codemode.wit.read({ snapshot_id, path: 'README.md', start_line: 1, end_line: 80 })"
-  }),
-  Object.freeze({
-    name: "context",
-    signature: "context({ snapshot_id, queries, globs?, context_lines?, cursor?, max_results?, max_bytes? })",
-    description: "Gather deterministic ranked multi-file evidence.",
-    example: "await codemode.wit.context({ snapshot_id, queries: ['backend'], max_results: 10 })"
-  })
-]);
+const __methods = /* WIT_METHODS */;
+const __helpEntries = Object.freeze(
+  __methods.map(({ operation, ...help }) => Object.freeze(help))
+);
 const __methodNames = __helpEntries.map(entry => entry.name).concat(["help"]);
 const __levenshtein = (left, right) => {
   const row = Array.from({ length: right.length + 1 }, (_, index) => index);
@@ -601,13 +566,12 @@ const __help = method => {
 };
 const __witTarget = Object.freeze({
   help: __help,
-  findRepositories: input => __hostOperation("wit_find_repositories", input),
-  refs: input => __hostOperation("wit_refs", input),
-  open: input => __hostOperation("wit_open", input),
-  list: input => __hostOperation("wit_list", input),
-  searchCode: input => __hostOperation("wit_search_code", input),
-  read: input => __hostOperation("wit_read", { ...input, format: input && input.format || "text" }),
-  context: input => __hostOperation("wit_context", input)
+  ...Object.fromEntries(__methods.map(({ name, operation }) => [
+    name,
+    input => __hostOperation(operation, operation === "wit_read"
+      ? { ...input, format: input && input.format || "text" }
+      : input)
+  ]))
 });
 const __wit = new Proxy(__witTarget, {
   get: (target, property) => {

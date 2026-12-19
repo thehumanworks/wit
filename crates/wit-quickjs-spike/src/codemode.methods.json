@@ -1,0 +1,58 @@
+[
+  {
+    "description": "Discover GitHub repositories when owner/repo is unknown; for fuzzy names use pattern plus a small max_items (for example { pattern: 'ratatuizilla', max_items: 5 }), then call open",
+    "example": "await codemode.wit.findRepositories({ pattern: 'ratatuizilla', max_items: 5 })",
+    "name": "findRepositories",
+    "operation": "wit_find_repositories",
+    "signature": "findRepositories({ pattern?, lang?, query?, cursor?, max_items?, max_bytes? })"
+  },
+  {
+    "description": "Discover default branch, branches, and tags, or resolve one ref before opening an immutable snapshot",
+    "example": "await codemode.wit.refs({ repo: 'owner/repo', max_items: 20 })",
+    "name": "refs",
+    "operation": "wit_refs",
+    "signature": "refs({ repo, ref?, cursor?, max_items?, max_bytes? })"
+  },
+  {
+    "description": "Open one immutable repository snapshot before listing, searching, or reading; reuse its snapshot_id to prevent mixed revisions",
+    "example": "await codemode.wit.open({ repo: 'owner/repo' })",
+    "name": "open",
+    "operation": "wit_open",
+    "signature": "open({ repo, ref?, freshness? })"
+  },
+  {
+    "description": "List bounded repository structure from a snapshot with explicit depth; use format: 'paths' for a compact paths-only result",
+    "example": "await codemode.wit.list({ snapshot_id, path: 'src', depth: 2, format: 'paths' })",
+    "name": "list",
+    "operation": "wit_list",
+    "signature": "list({ snapshot_id, path?, depth?, format?: 'structured' | 'paths', cursor?, max_items?, max_bytes? })"
+  },
+  {
+    "description": "Search one immutable snapshot with regex queries; narrow results with path_prefix, glob/globs, and exclude filters",
+    "example": "await codemode.wit.searchCode({ snapshot_id, queries: ['pub struct'], path_prefix: 'src', exclude: ['**/tests/**'] })",
+    "name": "searchCode",
+    "operation": "wit_search_code",
+    "signature": "searchCode({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, context_lines?, cursor?, max_results?, max_bytes? })"
+  },
+  {
+    "description": "Read a one-based inclusive line range of one file",
+    "example": "await codemode.wit.read({ snapshot_id, path: 'README.md', start_line: 1, end_line: 80 })",
+    "name": "read",
+    "operation": "wit_read",
+    "signature": "read({ snapshot_id, path, start_line?, end_line?, format?: 'text' | 'lines' | 'structured', cursor?, max_lines?, max_bytes? })"
+  },
+  {
+    "description": "Structural search on a snapshot via tree-sitter: mode 'symbols' (default) indexes definitions with exact line ranges, nesting, and signatures for rust/python/javascript/typescript/tsx/go/java/c; mode 'query' runs a raw tree-sitter query with a required language",
+    "example": "await codemode.wit.ast({ snapshot_id, path: 'src', kinds: ['fn'], name: '^render$' })",
+    "name": "ast",
+    "operation": "wit_ast",
+    "signature": "ast({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, query?, kinds?, name?, globs?, exclude?, max_files?, cursor?, max_items?, max_bytes? })"
+  },
+  {
+    "description": "Gather deterministic ranked multi-file evidence from a snapshot; use when one answer needs several bounded supporting snippets",
+    "example": "await codemode.wit.context({ snapshot_id, queries: ['backend'], max_results: 10 })",
+    "name": "context",
+    "operation": "wit_context",
+    "signature": "context({ snapshot_id, queries, globs?, context_lines?, cursor?, max_results?, max_bytes? })"
+  }
+]

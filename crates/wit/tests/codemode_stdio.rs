@@ -48,16 +48,8 @@ async fn shipped_code_mode_lists_deterministic_typed_contract() -> anyhow::Resul
     let declarations = include_str!("../codemode.wit.d.ts");
     assert!(description.ends_with(declarations));
     assert!(description.contains("help():"));
-    for method in [
-        "findRepositories",
-        "refs",
-        "open",
-        "list",
-        "searchCode",
-        "read",
-        "context",
-    ] {
-        assert!(description.contains(&format!("{method}(arguments:")));
+    for op in wit::operation_registry::OPERATIONS {
+        assert!(description.contains(&format!("{}(arguments:", op.code_method)));
     }
     assert_eq!(
         serde_json::to_vec(&tools)?,
@@ -91,39 +83,21 @@ async fn shipped_code_mode_supports_progressive_help_and_method_suggestions() ->
     )
     .await?;
 
-    assert_eq!(
-        result["methods"],
-        json!([
-            "help",
-            "findRepositories",
-            "refs",
-            "open",
-            "list",
-            "searchCode",
-            "read",
-            "context"
-        ])
-    );
-    assert_eq!(
-        result["overview"]["methods"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|method| method["name"].clone())
-            .collect::<Vec<_>>(),
-        json!([
-            "findRepositories",
-            "refs",
-            "open",
-            "list",
-            "searchCode",
-            "read",
-            "context"
-        ])
-        .as_array()
-        .unwrap()
-        .clone()
-    );
+    let methods: Vec<_> = wit::operation_registry::OPERATIONS
+        .iter()
+        .map(|op| op.code_method)
+        .collect();
+    let expected: Vec<_> = std::iter::once("help")
+        .chain(methods.iter().copied())
+        .collect();
+    assert_eq!(result["methods"], json!(expected));
+    let help = result["overview"]["methods"].as_array().unwrap();
+    assert_eq!(help.len(), methods.len());
+    for (entry, op) in help.iter().zip(wit::operation_registry::OPERATIONS) {
+        assert_eq!(entry["name"], op.code_method);
+        assert_eq!(entry["signature"], op.code_signature);
+        assert_eq!(entry["example"], op.code_example);
+    }
     assert_eq!(result["read"]["name"], "read");
     assert!(
         result["read"]["signature"]
@@ -143,6 +117,34 @@ async fn shipped_code_mode_supports_progressive_help_and_method_suggestions() ->
             .contains("findRepositories")
     );
 
+    shutdown_client(client).await?;
+    wait_for_empty_directory(temp.path()).await
+}
+
+#[tokio::test]
+async fn code_mode_reads_the_exact_span_reported_by_ast() -> anyhow::Result<()> {
+    let _serial = lock_stdio_child_tests().await;
+    let temp = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let fixture = seed_cached_repo(cache.path())?;
+    let client = start_code_client(temp.path(), Some((cache.path(), &fixture.git_config))).await?;
+    let result = call_code_success(
+        &client,
+        r#"
+        const { snapshot_id } = await codemode.wit.open({ repo: "owner/repo" });
+        const symbols = await codemode.wit.ast({ snapshot_id, path: "src", name: "^demo$" });
+        const { path, start_line, end_line } = symbols.items[0];
+        const source = await codemode.wit.read({ snapshot_id, path, start_line, end_line });
+        const matches = await codemode.wit.ast({
+          snapshot_id, path, mode: "query", language:"rust",
+          query: "(function_item name: (identifier) @name)"
+        });
+        return { body: source.text, name: matches.items[0].name, method: codemode.wit.help("ast").name };
+        "#,
+    ).await?;
+    assert_eq!(result["body"], "pub fn demo() {}");
+    assert_eq!(result["name"], "demo");
+    assert_eq!(result["method"], "ast");
     shutdown_client(client).await?;
     wait_for_empty_directory(temp.path()).await
 }

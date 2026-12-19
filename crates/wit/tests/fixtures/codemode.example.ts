@@ -2,6 +2,7 @@
 
 async function inspectRepository(): Promise<string> {
   const readHelp = codemode.wit.help("read");
+  const astHelp = codemode.wit.help("ast");
   const repositories = await codemode.wit.findRepositories({
     pattern: "ratatuizilla",
     lang: "Rust",
@@ -33,8 +34,14 @@ async function inspectRepository(): Promise<string> {
     exclude: ["**/tests/**"],
   });
 
-  const firstPath: string | undefined = listing.items[0]?.path;
-  const firstLine: number | undefined = search.items[0]?.match_line;
+  const definitions = await codemode.wit.ast({
+    snapshot_id: opened.snapshot_id,
+    path: "crates/wit/src",
+    name: "^OperationDescriptor$",
+    mode: "symbols",
+  });
+  const firstPath: string | undefined = definitions.items[0]?.path ?? search.items[0]?.path ?? listing.items[0]?.path;
+  const firstLine: number | undefined = definitions.items[0]?.start_line ?? search.items[0]?.match_line;
 
   const read = await codemode.wit.read({
     snapshot_id: opened.snapshot_id,
@@ -53,7 +60,7 @@ async function inspectRepository(): Promise<string> {
   const resolvedRef: string | undefined = refs.items[0]?.resolved_ref;
   const readText: string = read.text;
   const contextScore: number | undefined = context.items[0]?.score;
-  return `${readHelp.name}:${repositoryName ?? "none"}:${resolvedRef ?? "none"}:${firstPath ?? "none"}:${firstLine ?? 0}:${readText.length}:${contextScore ?? 0}`;
+  return `${astHelp.name}:${readHelp.name}:${repositoryName ?? "none"}:${resolvedRef ?? "none"}:${firstPath ?? "none"}:${firstLine ?? 0}:${readText.length}:${contextScore ?? 0}`;
 }
 
 void inspectRepository();

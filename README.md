@@ -248,9 +248,21 @@ The `code` tool accepts an async JavaScript function body, not TypeScript and no
 Call `codemode.wit.help()` for the method list, signatures, examples, and result limits, or
 `codemode.wit.help("read")` for one method. Use `await`, ordinary JavaScript control flow, and the
 generated `codemode.wit` methods `findRepositories`, `refs`, `open`, `list`, `searchCode`, `read`,
-and `context`. Unknown method errors include a nearest-name suggestion. The declarations are
-generated from the Rust operation registry and checked in at
-[`crates/wit/codemode.wit.d.ts`](crates/wit/codemode.wit.d.ts).
+`ast` and `context`. Unknown method errors include a nearest-name suggestion. The Rust operation
+registry generates the [TypeScript declarations](crates/wit/codemode.wit.d.ts) and
+[worker methods](crates/wit-quickjs-spike/src/codemode.methods.json).
+
+Use `codemode.wit.ast` to find a definition and pass its exact span to `read` in the same call.
+
+```js
+const { snapshot_id } = await codemode.wit.open({ repo: "thehumanworks/wit" });
+const { items } = await codemode.wit.ast({
+  snapshot_id, path: "crates/wit/src/ast.rs", name: "^line_range$"
+});
+if (!items.length) return { snapshot_id, items };
+const { path, start_line, end_line } = items[0];
+return await codemode.wit.read({ snapshot_id, path, start_line, end_line });
+```
 
 When the repository name is fuzzy, discovery stays in Code Mode:
 

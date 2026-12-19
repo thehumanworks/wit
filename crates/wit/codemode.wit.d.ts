@@ -78,7 +78,7 @@ export type ContextInput = { context_lines?: number | null; cursor?: string | nu
 
 export type ContextResult = { api_version: string; budget: BudgetInfo; has_more: boolean; items: Array<ContextItem>; next_cursor?: string | null; rendered_text?: string | null; returned_items: number };
 
-export type WitCodeModeMethod = "findRepositories" | "refs" | "open" | "list" | "searchCode" | "read" | "context";
+export type WitCodeModeMethod = "findRepositories" | "refs" | "open" | "list" | "searchCode" | "read" | "ast" | "context";
 
 export type WitCodeModeHelpEntry = { name: WitCodeModeMethod; signature: string; description: string; example: string };
 

@@ -6,17 +6,70 @@ verus! {
 
 pub enum Surface { Direct, Code }
 
-/// Both launchers must opt in to Code Mode explicitly. Each host operation
-/// must be present before either surface can serve the published v2 contract.
-pub fn surface(code: bool, registered: usize) -> (out: Option<Surface>)
+pub open spec fn bound(entries: Seq<(&str,&str)>, tool: &str, method: &str) -> bool {
+    exists|i: int| 0 <= i < entries.len() && (#[trigger] entries[i]).0@ == tool@ && entries[i].1@ == method@
+}
+
+/// A host operation and its JavaScript method must belong to the same
+/// descriptor. Searching the two columns independently would allow swaps.
+pub fn provides(entries: &[(&str, &str)], tool: &str, method: &str) -> (found: bool)
+    ensures found <==> bound(entries@, tool, method),
+{
+    let mut i = 0usize;
+    while i < entries.len()
+        invariant i <= entries.len(),
+            forall|j: int| 0 <= j < i ==> ((#[trigger] entries@[j]).0@ != tool@ || entries@[j].1@ != method@),
+        decreases entries.len() - i,
+    {
+        if entries[i].0 == tool && entries[i].1 == method {
+            assert(entries@[i as int].0@ == tool@ && entries@[i as int].1@ == method@);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub open spec fn complete(reg: Seq<(&str,&str)>) -> bool {
+    &&& reg.len() == 8
+    &&& bound(reg, "wit_find_repositories", "findRepositories")
+    &&& bound(reg, "wit_refs", "refs")
+    &&& bound(reg, "wit_open", "open")
+    &&& bound(reg, "wit_list", "list")
+    &&& bound(reg, "wit_search_code", "searchCode")
+    &&& bound(reg, "wit_read", "read")
+    &&& bound(reg, "wit_ast", "ast")
+    &&& bound(reg, "wit_context", "context")
+}
+
+/// Order is irrelevant. A duplicate or a swapped binding leaves a required
+/// pair missing, even when the registration count is correct.
+pub fn registry(entries: &[(&str, &str)]) -> (ok: bool)
+    ensures ok <==> complete(entries@),
+{
+    entries.len() == 8
+        && provides(entries, "wit_find_repositories", "findRepositories")
+        && provides(entries, "wit_refs", "refs")
+        && provides(entries, "wit_open", "open")
+        && provides(entries, "wit_list", "list")
+        && provides(entries, "wit_search_code", "searchCode")
+        && provides(entries, "wit_read", "read")
+        && provides(entries, "wit_ast", "ast")
+        && provides(entries, "wit_context", "context")
+}
+
+/// Direct mode requires the parent registry. Code Mode is opt-in and also
+/// requires the same complete set in the worker's compiled method catalog.
+pub fn surface(code: bool, host: &[(&str, &str)], worker: &[(&str, &str)]) -> (out: Option<Surface>)
     ensures
-        out.is_some() <==> registered == 8,
+        out.is_some() <==> (complete(host@) && (!code || complete(worker@))),
         out.is_some() ==> ((out.unwrap() is Direct) <==> !code),
         out.is_some() ==> ((out.unwrap() is Code) <==> code),
 {
-    if registered != 8 { None }
-    else if code { Some(Surface::Code) }
-    else { Some(Surface::Direct) }
+    if !registry(host) { return None; }
+    if !code { Some(Surface::Direct) }
+    else if registry(worker) { Some(Surface::Code) }
+    else { None }
 }
 
 /// A failed reservation cannot advance the counter. Successful attempts

@@ -152,13 +152,44 @@ async fn production_bridge_exposes_no_generic_host_handle_or_parent_secrets() ->
         assert_eq!(value[name], "undefined", "capability {name}");
     }
     assert_eq!(value["importBlocked"], true);
-    assert_eq!(value["methods"].as_array().map(Vec::len), Some(8));
+    assert_eq!(value["methods"].as_array().map(Vec::len), Some(9));
     assert!(
         value["methods"]
             .as_array()
             .unwrap()
             .iter()
             .any(|name| name == "help")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn each_documented_method_calls_its_own_host_operation() -> Result<()> {
+    let _guard = TEST_LOCK.lock().await;
+    let outcome = invoke_with_host_handler(
+        &worker(),
+        r#"
+        const pairs = {};
+        for (const entry of codemode.wit.help().methods) {
+          pairs[entry.name] = await codemode.wit[entry.name]({});
+        }
+        return pairs;
+        "#,
+        Limits::default(),
+        |operation, _| async move { Ok(json!(operation)) },
+    )
+    .await?;
+    let InvocationOutcome::Success(value, _) = outcome else {
+        bail!("method catalog dispatch failed: {outcome:?}");
+    };
+    assert_eq!(
+        value,
+        json!({
+            "findRepositories": "wit_find_repositories",
+            "refs": "wit_refs", "open": "wit_open", "list": "wit_list",
+            "searchCode": "wit_search_code", "read": "wit_read",
+            "ast": "wit_ast", "context": "wit_context",
+        })
     );
     Ok(())
 }

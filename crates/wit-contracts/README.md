@@ -15,7 +15,7 @@ macOS. Ordinary builds need only Cargo and the dependencies in `Cargo.lock`.
 
 The table names the proved decisions used by each command. Aliases `s`, `c`,
 `t` and `grep` use the same handlers. The Code Mode methods dispatch to the
-same eight MCP operations. All paged operations use the shared cursor and
+same eight MCP operations. The worker catalog and TypeScript declarations are generated from the Rust operation registry. All paged operations use the shared cursor and
 envelope rules in `mcp.rs`.
 
 | Command or tool | Verified functions | Expected behavior |
@@ -34,8 +34,8 @@ envelope rules in `mcp.rs`.
 | `wit ast query` | `ast::span`, `ast::prefix`, `ast::fits` | Convert half-open captures to inclusive lines without adding a line at column zero. Truncate UTF-8 snippets within the byte cap including the ellipsis. |
 | `wit skill load` | `skill::load` | Preserve embedded bytes and append LF only if absent. |
 | `wit skill install` | `skill::install` | Use the same canonical bytes and fixed suffix `wit-skill/SKILL.md` below the chosen root. |
-| `wit mcp` | `mcp::surface` | Select exactly one surface. Code Mode requires opt-in and the v2 host registry must have eight distinct names. |
-| `wit-mcp` | `mcp::surface` | Use the same direct or Code Mode selection as the subcommand. |
+| `wit mcp` | `mcp::surface`, `mcp::registry`, `mcp::provides` | Select exactly one surface. Code Mode requires opt-in and both the parent registry and worker catalog must contain the eight correct operation and JavaScript method pairs. |
+| `wit-mcp` | `mcp::surface`, `mcp::registry`, `mcp::provides` | Use the same direct or Code Mode selection as the subcommand. |
 | `wits` | `search::snippet_mode`, `search::gap`, `search::show_line` | Breaks separate non-contiguous lines. Compact snippets require snippet output and contain matching lines only. |
 | `wit_find_repositories` | `search::query`, `search::plan`, `search::page`, `lines::advance` | Keep the search prefix and bound page lookahead at GitHub's result cap. |
 | `wit_refs` | `refs::lookup`, `refs::choose`, `refs::full_sha` | Retry a rejected authenticated Git read once without the configured header and use the retry only on success. Qualified names cannot change namespace. Prefer a branch to a tag for ambiguous unqualified names. Only 40 hexadecimal digits qualify as a full commit ID. |

@@ -134,6 +134,38 @@ async function listTools(mode) {
     send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
     const listed = await response(2, "tools/list");
     if (listed.error) fail(`${mode} tools/list failed: ${JSON.stringify(listed.error)}`);
+    if (mode === "code") {
+      // A correct tools/list response says nothing about the methods the
+      // isolated JavaScript worker can actually call. Probe it offline.
+      send({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "code",
+          arguments: {
+            code: `
+              const wit = codemode.wit;
+              return {
+                callable: Object.keys(wit).filter(k => k !== "help" && typeof wit[k] === "function").sort(),
+                help: wit.help().methods.map(m => m.name).sort()
+              };
+            `,
+          },
+        },
+      });
+      const called = await response(3, "code");
+      if (called.error || called.result?.isError) fail("Code Mode worker failed to report its methods");
+      const expected = DIRECT_TOOLS.map(tool =>
+        tool.slice(4).replace(/_([a-z])/g, (_, next) => next.toUpperCase())
+      ).sort();
+      for (const field of ["callable", "help"]) {
+        const methods = called.result?.structuredContent?.[field];
+        if (JSON.stringify(methods) !== JSON.stringify(expected)) {
+          fail(`Code Mode ${field} mismatch. Expected ${expected.join(", ")}. Got ${JSON.stringify(methods)}`);
+        }
+      }
+    }
     return listed.result.tools.map((tool) => tool.name).sort();
   } finally {
     child.stdin.end();
@@ -152,4 +184,4 @@ for (const [mode, expected] of [
   }
 }
 
-console.log("direct and Code Mode tools/list smoke passed");
+console.log("direct and Code Mode tools/list and worker methods passed");

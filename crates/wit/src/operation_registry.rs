@@ -21,6 +21,8 @@ pub enum OperationClass {
 pub struct OperationDescriptor {
     pub name: &'static str,
     pub code_method: &'static str,
+    pub code_signature: &'static str,
+    pub code_example: &'static str,
     pub description: &'static str,
     pub classification: OperationClass,
     pub dispatch_target: DispatchTarget,
@@ -64,6 +66,8 @@ macro_rules! declare_operations {
         $target:ident {
             name: $name:literal,
             code_method: $code_method:literal,
+            code_args: $code_args:literal,
+            code_example: $code_example:literal,
             description: $description:literal,
             classification: $classification:ident,
             handler: $handler:ident,
@@ -81,6 +85,8 @@ macro_rules! declare_operations {
             $(OperationDescriptor {
                 name: $name,
                 code_method: $code_method,
+                code_signature: concat!($code_method, $code_args),
+                code_example: concat!("await codemode.wit.", $code_method, $code_example),
                 description: $description,
                 classification: OperationClass::$classification,
                 dispatch_target: DispatchTarget::$target,
@@ -117,6 +123,8 @@ declare_operations! {
     FindRepositories {
         name: "wit_find_repositories",
         code_method: "findRepositories",
+        code_args: "({ pattern?, lang?, query?, cursor?, max_items?, max_bytes? })",
+        code_example: "({ pattern: 'ratatuizilla', max_items: 5 })",
         description: "Discover GitHub repositories when owner/repo is unknown; for fuzzy names use pattern plus a small max_items (for example { pattern: 'ratatuizilla', max_items: 5 }), then call open",
         classification: Discovery,
         handler: find_repositories,
@@ -126,6 +134,8 @@ declare_operations! {
     Refs {
         name: "wit_refs",
         code_method: "refs",
+        code_args: "({ repo, ref?, cursor?, max_items?, max_bytes? })",
+        code_example: "({ repo: 'owner/repo', max_items: 20 })",
         description: "Discover default branch, branches, and tags, or resolve one ref before opening an immutable snapshot",
         classification: Discovery,
         handler: refs,
@@ -135,6 +145,8 @@ declare_operations! {
     Open {
         name: "wit_open",
         code_method: "open",
+        code_args: "({ repo, ref?, freshness? })",
+        code_example: "({ repo: 'owner/repo' })",
         description: "Open one immutable repository snapshot before listing, searching, or reading; reuse its snapshot_id to prevent mixed revisions",
         classification: Snapshot,
         handler: open,
@@ -144,6 +156,8 @@ declare_operations! {
     List {
         name: "wit_list",
         code_method: "list",
+        code_args: "({ snapshot_id, path?, depth?, format?: 'structured' | 'paths', cursor?, max_items?, max_bytes? })",
+        code_example: "({ snapshot_id, path: 'src', depth: 2, format: 'paths' })",
         description: "List bounded repository structure from a snapshot with explicit depth; use format: 'paths' for a compact paths-only result",
         classification: Read,
         handler: list,
@@ -153,6 +167,8 @@ declare_operations! {
     SearchCode {
         name: "wit_search_code",
         code_method: "searchCode",
+        code_args: "({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, context_lines?, cursor?, max_results?, max_bytes? })",
+        code_example: "({ snapshot_id, queries: ['pub struct'], path_prefix: 'src', exclude: ['**/tests/**'] })",
         description: "Search one immutable snapshot with regex queries; narrow results with path_prefix, glob/globs, and exclude filters",
         classification: Search,
         handler: search_code,
@@ -162,6 +178,8 @@ declare_operations! {
     Read {
         name: "wit_read",
         code_method: "read",
+        code_args: "({ snapshot_id, path, start_line?, end_line?, format?: 'text' | 'lines' | 'structured', cursor?, max_lines?, max_bytes? })",
+        code_example: "({ snapshot_id, path: 'README.md', start_line: 1, end_line: 80 })",
         description: "Read a one-based inclusive line range of one file",
         classification: Read,
         handler: read,
@@ -171,6 +189,8 @@ declare_operations! {
     Ast {
         name: "wit_ast",
         code_method: "ast",
+        code_args: "({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, query?, kinds?, name?, globs?, exclude?, max_files?, cursor?, max_items?, max_bytes? })",
+        code_example: "({ snapshot_id, path: 'src', kinds: ['fn'], name: '^render$' })",
         description: "Structural search on a snapshot via tree-sitter: mode 'symbols' (default) indexes definitions with exact line ranges, nesting, and signatures for rust/python/javascript/typescript/tsx/go/java/c; mode 'query' runs a raw tree-sitter query with a required language",
         classification: Search,
         handler: ast,
@@ -180,12 +200,32 @@ declare_operations! {
     Context {
         name: "wit_context",
         code_method: "context",
+        code_args: "({ snapshot_id, queries, globs?, context_lines?, cursor?, max_results?, max_bytes? })",
+        code_example: "({ snapshot_id, queries: ['backend'], max_results: 10 })",
         description: "Gather deterministic ranked multi-file evidence from a snapshot; use when one answer needs several bounded supporting snippets",
         classification: Search,
         handler: context,
         input: ContextArgs,
         output: Page<ContextItem>,
     },
+}
+
+/// Compile this catalog into the isolated worker. Its method dispatch and
+/// progressive help are built from the same records as the parent router.
+pub fn render_worker_methods() -> String {
+    let methods: Vec<_> = OPERATIONS
+        .iter()
+        .map(|op| {
+            serde_json::json!({
+                "operation": op.name,
+                "name": op.code_method,
+                "signature": op.code_signature,
+                "description": op.description,
+                "example": op.code_example,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&methods).expect("static method catalog is serializable") + "\n"
 }
 
 pub fn operation(name: &str) -> Option<&'static OperationDescriptor> {
@@ -347,9 +387,12 @@ pub fn render_typescript_declarations() -> String {
             ts_type(output_schema)
         ));
     }
-    rendered.push_str(
-        "export type WitCodeModeMethod = \"findRepositories\" | \"refs\" | \"open\" | \"list\" | \"searchCode\" | \"read\" | \"context\";\n\n",
-    );
+    let methods = OPERATIONS
+        .iter()
+        .map(|op| format!("{:?}", op.code_method))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    rendered.push_str(&format!("export type WitCodeModeMethod = {methods};\n\n"));
     rendered.push_str(
         "export type WitCodeModeHelpEntry = { name: WitCodeModeMethod; signature: string; description: string; example: string };\n\n",
     );
@@ -587,6 +630,40 @@ mod tests {
                 "operation": "wit_open",
                 "message": "arguments do not match the operation schema: invalid type: integer `42`, expected a string"
             })
+        );
+    }
+
+    #[test]
+    fn worker_routes_and_help_match_the_parent_registry() {
+        let compiled: Value =
+            serde_json::from_str(wit_quickjs_spike::worker::CODE_METHODS).unwrap();
+        assert_eq!(
+            compiled,
+            serde_json::from_str::<Value>(&render_worker_methods()).unwrap(),
+            "run scripts/generate_codemode_declarations.sh"
+        );
+        let host: Vec<_> = OPERATIONS
+            .iter()
+            .map(|op| (op.name, op.code_method))
+            .collect();
+        let mut worker = host.clone();
+        worker.reverse();
+        use wit_contracts::mcp::{Surface, surface};
+        assert!(matches!(surface(false, &host, &[]), Some(Surface::Direct)));
+        assert!(matches!(surface(true, &host, &worker), Some(Surface::Code)));
+        let first = worker[0].1;
+        worker[0].1 = worker[1].1;
+        worker[1].1 = first;
+        assert!(surface(true, &host, &worker).is_none(), "swapped methods");
+        worker.clone_from(&host);
+        worker.retain(|(tool, _)| *tool != "wit_ast");
+        assert!(
+            surface(true, &host, &worker).is_none(),
+            "missing worker method"
+        );
+        assert!(
+            surface(false, &worker, &host).is_none(),
+            "missing host operation"
         );
     }
 

@@ -353,14 +353,29 @@ pub async fn serve_mode(mode: McpMode) -> anyhow::Result<()> {
     use wit_contracts::mcp::Surface;
     let registered = OPERATIONS
         .iter()
-        .map(|op| op.name)
-        .collect::<std::collections::HashSet<_>>();
-    match wit_contracts::mcp::surface(mode == McpMode::Code, registered.len()) {
+        .map(|op| (op.name, op.code_method))
+        .collect::<Vec<_>>();
+    #[derive(serde::Deserialize)]
+    struct WorkerMethod<'a> {
+        operation: &'a str,
+        name: &'a str,
+    }
+    let worker = if mode == McpMode::Code {
+        serde_json::from_str::<Vec<WorkerMethod<'_>>>(wit_quickjs_spike::worker::CODE_METHODS)?
+            .into_iter()
+            .map(|op| (op.operation, op.name))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    match wit_contracts::mcp::surface(mode == McpMode::Code, &registered, &worker) {
         Some(Surface::Direct) => serve_stdio().await,
         Some(Surface::Code) => {
             crate::codemode::serve_stdio_with_worker(std::env::current_exe()?).await
         }
-        None => anyhow::bail!("incomplete MCP operation registry"),
+        None => {
+            anyhow::bail!("MCP operation registry or worker catalog does not match the v2 contract")
+        }
     }
 }
 

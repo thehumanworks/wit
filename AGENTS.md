@@ -14,6 +14,7 @@ This is a Cargo workspace with several crates:
 - `src/snapshot/`: Disk adapter + memory helpers (`memory_ops.rs`) for the shared `wit-snapshot` open/list/tree/read/search contract; CLI `--backend memory|disk` for tree/ls/cat/rg/sed/head/tail, cache pin, and branches.
 - `src/sed.rs`: POSIX-style sed parser and execution engine for `wit sed`. ~1140 lines including 25+ unit tests.
 - `src/ast.rs`: tree-sitter AST search (`symbols` definition index with exact ranges and nesting; `run_query` raw queries) for rust/python/javascript/typescript/tsx/go/java/c. Backs `wit ast` and MCP `wit_ast`; grammars are native-only (ADR 0008). Adding a language = grammar crate + extension list + definition query + kind labels; `every_builtin_symbol_query_compiles` guards the queries.
+- `src/operation_registry.rs` defines direct operations and Code Mode method metadata. After changing a method, run `bash scripts/generate_codemode_declarations.sh` to regenerate the TypeScript declarations and the worker catalog in `crates/wit-quickjs-spike/src/codemode.methods.json`.
 
 ### `crates/wit-snapshot/` — no-FS memory snapshots (+ wasm32 fetch client)
 - `src/lib.rs`: `SnapshotBackend` / `RepoSnapshot` traits and shared provenance types.
