@@ -1,6 +1,6 @@
 [package]
 name = "wit"
-version = "0.1.78"
+version = "0.1.79"
 edition = "2024"
 
 [lib]
@@ -61,6 +61,7 @@ streaming-iterator = "0.1"
 [dev-dependencies]
 wiremock = "0.6"
 rmcp = { version = "2", features = ["client", "transport-child-process"] }
+
 
 
 
