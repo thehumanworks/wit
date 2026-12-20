@@ -105,4 +105,34 @@ pub fn prefix(text: &[u8], limit: usize, marker: usize) -> (out: Option<usize>)
     Some(pos)
 }
 
+/// Prefer the entire callable. Center a shorter excerpt on the matching
+/// line, moving it inwards at either boundary. All lines are one-based.
+pub fn function_window(first: usize, last: usize, hit: usize, cap: usize)
+    -> (out: Option<(usize, usize)>)
+    ensures
+        out.is_some() <==> 0 < first <= hit <= last && cap > 0,
+        match out {
+            None => true,
+            Some((lo, hi)) => {
+                &&& first <= lo <= hit <= hi <= last
+                &&& hi - lo + 1 == crate::lines::smaller(last - first + 1, cap as int)
+                &&& lo == first || hi == last || hit - lo == cap / 2
+            },
+        },
+{
+    if first == 0 || first > hit || hit > last || cap == 0 { return None; }
+    if last - first < cap { return Some((first, last)); }
+    let lo = if hit - first < cap / 2 { first } else { hit - cap / 2 };
+    if last - lo < cap { Some((last - (cap - 1), last)) }
+    else { Some((lo, lo + (cap - 1))) }
+}
+
+/// Never guess between modules or follow a cycle, exclusion or over-budget edge.
+pub fn follow_export(candidates: usize, allowed: bool, cycle: bool, visited: usize, limit: usize)
+    -> (yes: bool)
+    ensures yes <==> candidates == 1 && allowed && !cycle && visited < limit,
+{
+    candidates == 1 && allowed && !cycle && visited < limit
+}
+
 } // verus!

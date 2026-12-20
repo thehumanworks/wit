@@ -175,4 +175,21 @@ pub fn score(exact: u32, path: u32, hits: u32, start: usize) -> (rank: i64)
     (exact as i64) * 100 + (path as i64) * 25 + (hits as i64) * 10 + 20 - penalty as i64
 }
 
+/// First hits precede all repeats. While searching, the final number of
+/// first hits lies between known and possible. Retain only repeats whose
+/// possible positions intersect this page. Set both bounds equal at EOF.
+pub fn repeat_in_window(index: usize, known: usize, possible: usize, offset: usize, limit: usize)
+    -> (keep: bool)
+    ensures
+        keep <==> known <= possible && limit > 0 &&
+            index + possible >= offset && index + known < offset + limit,
+{
+    if known > possible || limit == 0 { return false; }
+    if index >= offset {
+        index - offset < limit && known < limit - (index - offset)
+    } else {
+        possible >= offset - index && (known < offset - index || known - (offset - index) < limit)
+    }
+}
+
 } // verus!

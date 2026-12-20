@@ -8,19 +8,20 @@ use std::path::PathBuf;
 const SKILL_MD: &str = include_str!("skill/SKILL.md");
 use wit::{
     ast::{self, AstLanguage, SymbolFilter},
+    coverage::ScanReport,
     ensure_rustls_provider,
     gitops::ops::{
         BlobWalkOptions, BranchMetadata, CacheAcquisitionMode, CacheBranchSelection, CachedRead,
-        GrepOptions, GrepResult, IgnoreMatcher, collect_tree, grep_repo_with_options,
+        GrepOptions, GrepResult, IgnoreMatcher, collect_tree, grep_repo_with_report,
         list_dir_with_ignore, list_remote_branches, open_github_ref, read_file,
-        read_file_with_ignore, revalidate_github_repo, walk_text_blobs_filtered,
+        read_file_with_ignore, revalidate_github_repo, walk_text_blobs_with_report,
     },
     mcp::McpMode,
     search::{DEFAULT_GITHUB_REPO_LIMIT, MAX_GITHUB_REPOS},
     search_run, sed,
     snapshot::{
-        CliSnapshotBackend, grep_memory_snapshot, list_remote_branches_api, preview_text,
-        read_memory_text, walk_memory_text_blobs_filtered,
+        CliSnapshotBackend, grep_memory_with_report, list_remote_branches_api, preview_text,
+        read_memory_text, walk_memory_with_report,
     },
 };
 use wit_snapshot::{DirEntry, EntryKind, MemoryBackend, RepoSnapshot, SnapshotProvenance};
@@ -316,6 +317,14 @@ enum Commands {
         #[arg(short = 'm', long)]
         max_count: Option<usize>,
 
+        /// Show the enclosing function or method (up to 60 lines), marking cuts
+        #[arg(short = 'W', long, conflicts_with_all = ["files", "count", "files_with_matches", "invert_match"])]
+        function_context: bool,
+
+        /// List skipped files and reasons on stderr alongside the coverage warning
+        #[arg(long, conflicts_with = "files")]
+        show_skipped: bool,
+
         /// Lines of context to show before and after matches
         #[arg(short = 'C', long, default_value_t = 0)]
         context: usize,
@@ -556,6 +565,10 @@ enum AstCommands {
         #[arg(short = 'k', long = "kind", value_name = "KIND", action = ArgAction::Append)]
         kind: Vec<String>,
 
+        /// Trace one exact Python export from a module to its definition (up to 12 files)
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["name", "kind", "source", "glob"])]
+        export: Option<String>,
+
         /// Keep only definitions whose name matches this regex
         #[arg(long = "name", value_name = "REGEX")]
         name: Option<String>,
@@ -567,6 +580,10 @@ enum AstCommands {
         /// Restrict to one language (rust, python, javascript, typescript, tsx, go, java, c)
         #[arg(long = "lang", value_name = "LANG")]
         lang: Option<String>,
+
+        /// List skipped files and reasons on stderr alongside the coverage warning
+        #[arg(long)]
+        show_skipped: bool,
 
         /// Maximum files to parse (default: 500)
         #[arg(long = "max-files", default_value_t = 500)]
@@ -609,6 +626,10 @@ enum AstCommands {
         /// Glob pattern to filter files (e.g., "*.rs", "src/**")
         #[arg(short = 'g', long = "glob")]
         glob: Option<String>,
+
+        /// List skipped files and reasons on stderr alongside the coverage warning
+        #[arg(long)]
+        show_skipped: bool,
 
         /// Maximum files to parse (default: 500)
         #[arg(long = "max-files", default_value_t = 500)]
@@ -1345,73 +1366,92 @@ async fn run_ast(
     ignore_patterns: &[String],
     argv: &[String],
 ) -> anyhow::Result<()> {
-    let (repo, branch, refresh_cache, args, glob, lang, max_files, json, backend, job) =
-        match command {
-            AstCommands::Symbols {
-                repo,
-                branch,
-                refresh_cache,
-                args,
-                kind,
-                source,
-                name,
-                glob,
-                lang,
-                max_files,
-                json,
-                backend,
-            } => {
-                let filter = SymbolFilter {
-                    kinds: kind,
-                    name: match name {
-                        Some(pattern) => Some(
-                            regex::Regex::new(&pattern)
-                                .map_err(|err| anyhow::anyhow!("invalid --name regex: {err}"))?,
-                        ),
-                        None => None,
-                    },
-                };
-                (
-                    repo,
-                    branch,
-                    refresh_cache,
-                    args,
-                    glob,
-                    lang,
-                    max_files,
-                    json,
-                    backend,
-                    AstJob::Symbols(filter, source),
-                )
-            }
-            AstCommands::Query {
-                query,
-                repo,
-                branch,
-                refresh_cache,
-                args,
-                lang,
-                glob,
-                max_files,
-                json,
-                backend,
-            } => (
-                repo,
-                branch,
-                refresh_cache,
-                args,
-                glob,
-                lang,
-                max_files,
-                json,
-                backend,
-                // The language is resolved below once the path is known.
-                AstJob::Query {
-                    language: AstLanguage::Rust,
-                    query,
+    let (
+        repo,
+        branch,
+        refresh_cache,
+        args,
+        glob,
+        lang,
+        max_files,
+        show_skipped,
+        json,
+        backend,
+        export,
+        job,
+    ) = match command {
+        AstCommands::Symbols {
+            repo,
+            branch,
+            refresh_cache,
+            args,
+            kind,
+            source,
+            export,
+            name,
+            glob,
+            lang,
+            max_files,
+            show_skipped,
+            json,
+            backend,
+        } => {
+            let filter = SymbolFilter {
+                kinds: kind,
+                name: match name {
+                    Some(pattern) => Some(
+                        regex::Regex::new(&pattern)
+                            .map_err(|err| anyhow::anyhow!("invalid --name regex: {err}"))?,
+                    ),
+                    None => None,
                 },
-            ),
-        };
+            };
+            (
+                repo,
+                branch,
+                refresh_cache,
+                args,
+                glob,
+                lang,
+                max_files,
+                show_skipped,
+                json,
+                backend,
+                export,
+                AstJob::Symbols(filter, source),
+            )
+        }
+        AstCommands::Query {
+            query,
+            repo,
+            branch,
+            refresh_cache,
+            args,
+            lang,
+            glob,
+            max_files,
+            show_skipped,
+            json,
+            backend,
+        } => (
+            repo,
+            branch,
+            refresh_cache,
+            args,
+            glob,
+            lang,
+            max_files,
+            show_skipped,
+            json,
+            backend,
+            None,
+            // The language is resolved below once the path is known.
+            AstJob::Query {
+                language: AstLanguage::Rust,
+                query,
+            },
+        ),
+    };
     let (repo, paths) = if matches!(job, AstJob::Symbols(..)) {
         let mut args = args.into_iter();
         rg_repo_and_paths(repo, args.next(), args.collect())?
@@ -1432,6 +1472,81 @@ async fn run_ast(
         })?),
         None => None,
     };
+    if let Some(name) = export {
+        let [entry] = paths.as_slice() else {
+            anyhow::bail!("--export requires exactly one Python file");
+        };
+        if language_filter.is_some_and(|lang| lang != AstLanguage::Python)
+            || !entry.ends_with(".py")
+        {
+            anyhow::bail!("--export requires a Python module ending in .py");
+        }
+        let ignore = IgnoreMatcher::new(ignore_patterns)?;
+        let allowed = |p: &str| !ignore.is_ignored(p);
+        let sites = match CliSnapshotBackend::from_env_or_flag(backend.as_deref())
+            .map_err(anyhow::Error::msg)?
+        {
+            CliSnapshotBackend::Disk => {
+                let repository =
+                    open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
+                        .await?;
+                let paths = wit::gitops::ops::sorted_blob_paths(&repository)?;
+                ast::trace_export(
+                    entry,
+                    &name,
+                    max_files,
+                    |p| {
+                        paths
+                            .binary_search_by(|(file, _)| file.as_str().cmp(p))
+                            .is_ok()
+                    },
+                    allowed,
+                    |p| std::future::ready(read_file(&repository, &p).map_err(|e| e.to_string())),
+                )
+                .await
+            }
+            CliSnapshotBackend::Memory => {
+                // The target can be outside the entry module's directory.
+                let snap = MemoryBackend::from_env()?
+                    .open_index(&repo, branch.as_deref(), &[])
+                    .await?;
+                print_memory_provenance(snap.provenance());
+                let snap = &snap;
+                ast::trace_export(
+                    entry,
+                    &name,
+                    max_files,
+                    |p| snap.entry(p).is_some_and(|e| e.kind == EntryKind::File),
+                    allowed,
+                    |p| async move {
+                        snap.read(&p)
+                            .await
+                            .map(|f| f.text)
+                            .map_err(|e| e.to_string())
+                    },
+                )
+                .await
+            }
+        }
+        .map_err(anyhow::Error::msg)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&sites)?);
+        } else {
+            for site in sites {
+                let symbol = site.symbol;
+                let lines = if symbol.start_line == symbol.end_line {
+                    symbol.start_line.to_string()
+                } else {
+                    format!("{}-{}", symbol.start_line, symbol.end_line)
+                };
+                println!("{}:{lines}  {}", site.path, symbol.signature);
+                if let Some(reason) = site.unresolved {
+                    println!("  unresolved: {reason}");
+                }
+            }
+        }
+        return Ok(());
+    }
     let job = match job {
         AstJob::Query { query, .. } => {
             let language = language_filter
@@ -1464,6 +1579,7 @@ async fn run_ast(
                 AstJob::Query { language, .. } => *language == lang,
             })
     };
+    let mut scan = ScanReport::new(show_skipped);
     let mut excerpts = SourceOutput::default();
     let mut reports: Vec<AstFileReport> = Vec::new();
     let mut parsed = 0usize;
@@ -1513,7 +1629,7 @@ async fn run_ast(
             let repository =
                 open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache)).await?;
             wit::gitops::ops::ensure_search_paths_exist(&repository, &paths)?;
-            walk_text_blobs_filtered(&repository, &walk, accepts, &mut visit)?;
+            walk_text_blobs_with_report(&repository, &walk, accepts, &mut scan, &mut visit)?;
         }
         CliSnapshotBackend::Memory => {
             let backend = MemoryBackend::from_env()?;
@@ -1529,11 +1645,12 @@ async fn run_ast(
             print_memory_provenance(snap.provenance());
             wit::snapshot::ensure_memory_paths_exist(&snap, &paths)?;
             truncated =
-                walk_memory_text_blobs_filtered(&snap, &walk, accepts, max_files, &mut visit)
+                walk_memory_with_report(&snap, &walk, accepts, max_files, &mut scan, &mut visit)
                     .await?;
         }
     }
 
+    scan.warn("--max-files");
     if let Some(path) = &path
         && reports.is_empty()
         && AstLanguage::from_path(path).is_none()
@@ -1588,7 +1705,7 @@ async fn run_ast(
     }
     if truncated {
         eprintln!(
-            "note: stopped after {max_files} files (raise --max-files or narrow PATH/--glob)"
+            "warning: incomplete search, stopped after {max_files} files (raise --max-files or narrow PATH/--glob)"
         );
     }
     Ok(())
@@ -1948,6 +2065,8 @@ async fn async_main() -> anyhow::Result<()> {
             smart_case,
             word_regexp,
             invert_match,
+            function_context,
+            show_skipped,
             max_count,
             context,
             before_context,
@@ -1994,6 +2113,7 @@ async fn async_main() -> anyhow::Result<()> {
                 .ignore(ignore_patterns.clone())
                 .files_with_matches(files_with_matches)
                 .count(count);
+            opts.function_context = function_context;
             if let Some(max_count) = max_count {
                 opts = opts.max_count(max_count);
             }
@@ -2061,10 +2181,16 @@ async fn async_main() -> anyhow::Result<()> {
                 return Ok(());
             };
 
+            let mut report = ScanReport::new(show_skipped);
             let result = match &source {
-                RgSource::Disk(repository) => grep_repo_with_options(repository, &pattern, &opts)?,
-                RgSource::Memory(snap) => grep_memory_snapshot(snap, &pattern, &opts).await?,
+                RgSource::Disk(repository) => {
+                    grep_repo_with_report(repository, &pattern, &opts, &mut report)?
+                }
+                RgSource::Memory(snap) => {
+                    grep_memory_with_report(snap, &pattern, &opts, &mut report).await?
+                }
             };
+            report.warn("--max-count");
 
             match result {
                 GrepResult::Matches(matches) => {
@@ -2074,7 +2200,8 @@ async fn async_main() -> anyhow::Result<()> {
                     }
 
                     let mut current_file = String::new();
-                    let has_context = before_context > 0 || after_context > 0 || context > 0;
+                    let has_context =
+                        function_context || before_context > 0 || after_context > 0 || context > 0;
 
                     for m in matches {
                         if m.path != current_file {
@@ -2087,8 +2214,8 @@ async fn async_main() -> anyhow::Result<()> {
                             }
                         }
 
-                        if m.line_number == 0 && m.content == "--" {
-                            println!("{}", "--".dimmed());
+                        if m.line_number == 0 {
+                            println!("{}", m.content.dimmed());
                             continue;
                         }
 

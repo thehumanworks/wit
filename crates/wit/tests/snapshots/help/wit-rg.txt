@@ -31,6 +31,10 @@ Options:
           Invert match (show non-matching lines)
   -m, --max-count <MAX_COUNT>
           Maximum number of matches to show (-m 0 disables searching, like rg)
+  -W, --function-context
+          Show the enclosing function or method (up to 60 lines), marking cuts
+      --show-skipped
+          List skipped files and reasons on stderr alongside the coverage warning
   -C, --context <CONTEXT>
           Lines of context to show before and after matches [default: 0]
   -B, --before-context <BEFORE_CONTEXT>

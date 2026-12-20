@@ -2,6 +2,7 @@
 //!
 //! These operate on an in-RAM [`MemorySnapshot`] and never write `WIT_CACHE_DIR`.
 
+use crate::coverage::{ScanReport, SkipReason};
 use crate::gitops::ops::{
     BlobWalkOptions, GrepMatch, GrepOptions, GrepResult, IgnoreMatcher, path_glob,
     path_under_prefix, search_with_matcher,
@@ -42,6 +43,15 @@ pub async fn grep_memory_snapshot<C: GitHubHttpClient + 'static>(
     pattern: &str,
     opts: &GrepOptions,
 ) -> anyhow::Result<GrepResult> {
+    grep_memory_with_report(snap, pattern, opts, &mut ScanReport::default()).await
+}
+
+pub async fn grep_memory_with_report<C: GitHubHttpClient + 'static>(
+    snap: &MemorySnapshot<C>,
+    pattern: &str,
+    opts: &GrepOptions,
+    report: &mut ScanReport,
+) -> anyhow::Result<GrepResult> {
     let ignore_matcher = IgnoreMatcher::new(&opts.ignore)?;
 
     let selects = opts.selector()?;
@@ -57,7 +67,7 @@ pub async fn grep_memory_snapshot<C: GitHubHttpClient + 'static>(
             && !ignore_matcher.is_ignored(&entry.path)
     });
     if opts.max_count != Some(0) {
-        scan_text(snap, entries, usize::MAX, |path, text| {
+        scan_text(snap, entries, usize::MAX, 0, report, |path, text| {
             let remaining = opts
                 .max_count
                 .map_or(usize::MAX, |max| max - total_match_count);
@@ -79,6 +89,7 @@ pub async fn grep_memory_snapshot<C: GitHubHttpClient + 'static>(
         })
         .await?;
     }
+    report.stopped = opts.max_count == Some(total_match_count);
 
     if opts.files_with_matches {
         Ok(GrepResult::Files(file_matches))
@@ -129,6 +140,25 @@ pub async fn walk_memory_text_blobs_filtered<C: GitHubHttpClient + 'static>(
     limit: usize,
     visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
+    walk_memory_with_report(
+        snap,
+        opts,
+        accepts,
+        limit,
+        &mut ScanReport::default(),
+        visit,
+    )
+    .await
+}
+
+pub async fn walk_memory_with_report<C: GitHubHttpClient + 'static>(
+    snap: &MemorySnapshot<C>,
+    opts: &BlobWalkOptions,
+    accepts: impl Fn(&str) -> bool,
+    limit: usize,
+    report: &mut ScanReport,
+    visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
     let ignore = IgnoreMatcher::new(&opts.ignore)?;
     let matches = path_glob(opts.glob.as_deref())?;
     let entries = snap.walk_entries().into_iter().filter(|entry| {
@@ -136,10 +166,9 @@ pub async fn walk_memory_text_blobs_filtered<C: GitHubHttpClient + 'static>(
             && path_under_prefix(&entry.path, opts.path_prefix.as_deref().unwrap_or(""))
             && !ignore.is_ignored(&entry.path)
             && matches(&entry.path)
-            && (opts.max_bytes == 0 || entry.size.is_none_or(|size| size <= opts.max_bytes as u64))
             && accepts(&entry.path)
     });
-    scan_text(snap, entries, limit, visit).await
+    scan_text(snap, entries, limit, opts.max_bytes, report, visit).await
 }
 
 /// Bound in-flight requests, preserve path order, and drop pending futures
@@ -148,13 +177,16 @@ async fn scan_text<C: GitHubHttpClient + 'static>(
     snap: &MemorySnapshot<C>,
     entries: impl Iterator<Item = wit_snapshot::WalkEntry>,
     mut remaining: usize,
+    max_bytes: usize,
+    report: &mut ScanReport,
     mut visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     use wit_snapshot::SnapshotError;
-    let max = snap.limits().max_blob_bytes;
-    let mut entries = entries
-        .filter(|entry| entry.size.is_none_or(|size| size <= max))
-        .peekable();
+    let mut max = snap.limits().max_blob_bytes;
+    if max_bytes > 0 {
+        max = max.min(max_bytes as u64);
+    }
+    let mut entries = entries.peekable();
     while entries.peek().is_some() {
         if remaining == 0 {
             return Ok(true);
@@ -162,6 +194,11 @@ async fn scan_text<C: GitHubHttpClient + 'static>(
         let mut batch = Vec::new();
         let mut budget = snap.limits().memory_budget_bytes.min(2 * 1024 * 1024);
         while let Some(entry) = entries.peek() {
+            if entry.size.is_some_and(|size| size > max) {
+                report.skip(&entry.path, SkipReason::Oversized);
+                entries.next();
+                continue;
+            }
             let size = entry.size.unwrap_or(max) as usize;
             if !batch.is_empty() && (batch.len() >= remaining.min(32) || size > budget) {
                 break;
@@ -181,7 +218,14 @@ async fn scan_text<C: GitHubHttpClient + 'static>(
         while let Some((path, text)) = reads.next().await {
             let text = match text {
                 Ok(text) => text,
-                Err(SnapshotError::BinaryFile(_) | SnapshotError::OversizedBlob(_)) => continue,
+                Err(SnapshotError::BinaryFile(_)) => {
+                    report.skip(&path, SkipReason::Binary);
+                    continue;
+                }
+                Err(SnapshotError::OversizedBlob(_)) => {
+                    report.skip(&path, SkipReason::Oversized);
+                    continue;
+                }
                 Err(error) => {
                     return Err(anyhow::Error::new(error).context(format!("could not read {path}")));
                 }
@@ -428,6 +472,31 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("fail.rs"));
+    }
+
+    #[tokio::test]
+    async fn report_eligible_skips_only_and_do_not_fetch_large_files() {
+        let (client, snap) = read_fixture(&["large.rs", "large.md", "bin.rs", "ok.rs"]);
+        let mut report = ScanReport::new(true);
+        let result = grep_memory_with_report(
+            &snap,
+            "absent",
+            &GrepOptions::new().glob(Some("*.rs".into())),
+            &mut report,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, GrepResult::Matches(hits) if hits.is_empty()));
+        let coverage = report.coverage(false, 0);
+        assert!(!coverage.complete);
+        assert_eq!((coverage.oversized, coverage.binary), (1, 1));
+        let paths = coverage
+            .skipped_paths
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect::<Vec<_>>();
+        assert!(paths.contains(&"large.rs") && paths.contains(&"bin.rs"));
+        assert_eq!(client.calls.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

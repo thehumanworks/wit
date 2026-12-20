@@ -49,11 +49,12 @@ Direct mode is the default and current recommendation. Use it for a simple open,
 
 1. If `owner/repo` is unknown, call `wit_find_repositories` with narrow GitHub qualifiers.
 2. Call `wit_refs` when branch or tag discovery matters. Every snapshot tool accepts `snapshot_id: "owner/repo@ref"` (or `owner/repo` for the default branch) and opens it in the same call, so `wit_open` is optional; the first call pins that ref to one commit for the server session. Call `wit_open` when you need the resolved commit up front, and reuse the same `snapshot_id` throughout the task.
-3. Call `wit_list` to orient with an explicit depth, or `wit_search_code` when symbols or text are known.
+3. Call `wit_list` to orient with an explicit depth, or `wit_search_code` when symbols or text are known. Use one regex per term. First hits precede repeats. Check `coverage.query_status` in input order. Use `function_context: true` for enclosing functions and check `function.truncated` for cuts.
 4. Call `wit_read` with explicit one-based line ranges for precise evidence.
 5. Call `wit_context` when one deterministic operation should rank and merge evidence across files. It does not invoke a model or embeddings.
 6. Call `wit_ast` for structure instead of text: `mode: "symbols"` (default) returns every definition in a file or directory with exact one-based line ranges, nesting, and signatures, so the next `wit_read` can be precise; `mode: "query"` with `language` runs a raw tree-sitter query (for example `(call_expression function: (identifier) @callee (#eq? @callee "render"))`) for questions regex cannot express. Supported: rust, python, javascript, typescript, tsx, go, java, c.
-7. When `has_more` is true, pass `next_cursor` back with otherwise unchanged arguments. Changed arguments or snapshots invalidate a cursor.
+   To trace a Python re-export, pass the entry module in `path` and the exact public name in `export`. Cite both the import and definition. Stop if `unresolved` is present.
+7. Check `coverage.complete` before reporting absence. Use `show_skipped: true` to identify gaps. When `has_more` is true, pass `next_cursor` back with otherwise unchanged arguments. Changed arguments or snapshots invalidate a cursor.
 8. Responses are structured by default and bounded to 64 KiB. `structuredContent` carries the full response; the text content block states shared provenance once and prints lines as `N: text`, which costs agents far fewer tokens. Set `WIT_MCP_CONTENT=json` to receive the serialized structured response as text instead.
 
 ## Experimental Code Mode
@@ -73,7 +74,7 @@ Direct mode (the default and recommendation for simple calls) exposes these eigh
 - `wit_refs`: discover default branch, branches, and tags.
 - `wit_open`: pin a default branch, named branch, tag, or full commit SHA into an immutable server-lifetime snapshot.
 - `wit_list`: bounded structure listing with explicit depth.
-- `wit_search_code`: bounded multi-query regex search with atomic context groups and provenance.
+- `wit_search_code`: multi-query regex search with the first hit per term before repeats, optional function context and explicit scan coverage.
 - `wit_read`: explicit one-based inclusive line-range read with provenance.
 - `wit_context`: deterministic ranked and merged multi-file evidence.
 - `wit_ast`: tree-sitter structural search — `symbols` (definitions with exact line ranges, nesting, signatures) or `query` (raw tree-sitter query with captures) for rust, python, javascript, typescript, tsx, go, java, and c.

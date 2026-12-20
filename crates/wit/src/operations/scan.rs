@@ -1,0 +1,611 @@
+//! One pass over the selected blobs. A query's first hit precedes all repeat
+//! hits. Within each group the order is path, line, then input query order.
+//! The cursor counts delivered items in that order, even after byte clipping.
+use super::*;
+use wit_contracts::mcp::repeat_in_window;
+
+pub(super) struct SearchWindow<'a> {
+    pub queries: &'a [(String, Regex)],
+    pub filters: SearchPathFilters,
+    pub context_lines: usize,
+    pub function_context: bool,
+    /// Only search pages promote first hits and stop at the byte budget.
+    /// Context ranking requires the complete candidate set up to its cap.
+    pub page_bytes: Option<usize>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl SearchPathFilters {
+    fn accepts(&self, path: &str) -> bool {
+        path_has_prefix(path, &self.prefix)
+            && self.includes.as_ref().is_none_or(|set| set.is_match(path))
+            && self.excludes.as_ref().is_none_or(|set| !set.is_match(path))
+    }
+}
+
+#[derive(Default)]
+struct Hits {
+    first: Vec<SearchItem>,
+    repeats: Vec<(usize, SearchItem)>,
+    repeat_count: usize,
+    repeat_bytes: usize,
+    full: bool,
+}
+
+impl SearchWindow<'_> {
+    pub async fn scan(
+        &self,
+        context: &OperationContext,
+        snapshot: &SnapshotHandle,
+        report: &mut ScanReport,
+    ) -> Result<Vec<SearchItem>, String> {
+        let mut hits = Hits::default();
+        if self.page_bytes.is_some() {
+            report.first_hits = vec![None; self.queries.len()];
+        }
+        const MAX_BYTES: u64 = 4 * 1024 * 1024;
+        if let Some(memory) = snapshot.memory() {
+            for entry in memory.walk_entries() {
+                context.check()?;
+                if entry.kind != EntryKind::File || !self.filters.accepts(&entry.path) {
+                    continue;
+                }
+                if entry.size.is_some_and(|size| size > MAX_BYTES) {
+                    report.skip(&entry.path, SkipReason::Oversized);
+                    continue;
+                }
+                if let Some(text) =
+                    scannable_blob(context, memory, &entry.sha, MAX_BYTES, &entry.path, report)
+                        .await?
+                    && !self.collect(
+                        context,
+                        snapshot,
+                        &entry.path,
+                        &entry.sha,
+                        &text,
+                        report,
+                        &mut hits,
+                    )?
+                {
+                    break;
+                }
+            }
+        } else {
+            let mut blobs = BlobBatch::open(snapshot)?;
+            walk_tree(context, snapshot, |entry| {
+                if entry.kind != "blob" || !self.filters.accepts(&entry.path) {
+                    return Ok(true);
+                }
+                if entry.size.is_some_and(|size| size > MAX_BYTES) {
+                    report.skip(&entry.path, SkipReason::Oversized);
+                    return Ok(true);
+                }
+                let Some(text) =
+                    blobs.text(context, &entry.oid, MAX_BYTES as usize, &entry.path, report)?
+                else {
+                    return Ok(true);
+                };
+                self.collect(
+                    context,
+                    snapshot,
+                    &entry.path,
+                    &entry.oid,
+                    &text,
+                    report,
+                    &mut hits,
+                )
+            })?;
+        }
+
+        let first = hits.first.len();
+        let repeats = hits
+            .repeats
+            .into_iter()
+            .filter(|(index, _)| repeat_in_window(*index, first, first, self.offset, self.limit))
+            .map(|(_, item)| item);
+        Ok(hits
+            .first
+            .into_iter()
+            .skip(self.offset)
+            .chain(repeats)
+            .take(self.limit)
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect(
+        &self,
+        context: &OperationContext,
+        snapshot: &SnapshotHandle,
+        path: &str,
+        oid: &str,
+        text: &str,
+        report: &mut ScanReport,
+        hits: &mut Hits,
+    ) -> Result<bool, String> {
+        let lines = text.lines().collect::<Vec<_>>();
+        let mut functions = None;
+        let stop = self.offset.saturating_add(self.limit);
+        for (i, line) in lines.iter().enumerate() {
+            if i % 1024 == 0 {
+                context.check()?;
+            }
+            for (q, (query, regex)) in self.queries.iter().enumerate() {
+                let first = report.first_hits.get(q) == Some(&None);
+                // Once enough repeats have been seen, only a new term can
+                // change this page. Do not materialize or test more repeats.
+                if !first && hits.full {
+                    continue;
+                }
+                let Some(found) = regex.find(line) else {
+                    continue;
+                };
+                let index = hits.repeat_count;
+                if first {
+                    for (slot, (term, _)) in report.first_hits.iter_mut().zip(self.queries) {
+                        if term == query {
+                            *slot = Some(hits.first.len());
+                        }
+                    }
+                } else {
+                    hits.repeat_count += 1;
+                }
+                if first
+                    || repeat_in_window(
+                        index,
+                        hits.first.len(),
+                        report.first_hits.len(),
+                        self.offset,
+                        self.limit,
+                    )
+                {
+                    let function = if self.function_context {
+                        functions
+                            .get_or_insert_with(|| ast::Functions::for_file(path, text))
+                            .enclosing(i, found.start())
+                    } else {
+                        None
+                    };
+                    let (start, end) = match &function {
+                        Some(f) => f.window(i),
+                        None => wit_contracts::lines::around(
+                            lines.len(),
+                            i,
+                            self.context_lines,
+                            self.context_lines,
+                        ),
+                    };
+                    let item = SearchItem {
+                        snapshot_id: snapshot.snapshot_id().to_owned(),
+                        repo: snapshot.repo().to_owned(),
+                        commit_sha: snapshot.commit_sha().to_owned(),
+                        path: path.to_owned(),
+                        blob_sha: oid.to_owned(),
+                        query: query.clone(),
+                        match_line: i + 1,
+                        start_line: start + 1,
+                        end_line: end,
+                        function,
+                        lines: (start..end)
+                            .map(|n| SourceLine {
+                                line_number: n + 1,
+                                text: lines[n].to_owned(),
+                            })
+                            .collect(),
+                    };
+                    if first {
+                        hits.first.push(item);
+                    } else {
+                        // Count only repeats that cannot be skipped by this cursor.
+                        // Once their raw source exceeds the whole page, retain one
+                        // lookahead so narrowing the first item still leaves a cursor.
+                        if let Some(bytes) = self.page_bytes
+                            && hits.first.len() + index >= self.offset
+                        {
+                            hits.full = hits.repeat_bytes > bytes;
+                            hits.repeat_bytes +=
+                                item.lines.iter().map(|line| line.text.len()).sum::<usize>();
+                        }
+                        hits.repeats.push((index, item));
+                    }
+                }
+                hits.full |= hits.first.len() + hits.repeat_count >= stop;
+                if hits.full && report.first_hits.iter().all(Option::is_some) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl SearchItem {
+    /// A large enclosing definition need not prevent the actual hit from
+    /// fitting. Re-measure the full envelope after each cut.
+    pub(super) fn narrow(&mut self) -> bool {
+        let Some(function) = &mut self.function else {
+            return false;
+        };
+        if self.lines.len() <= 1 {
+            return false;
+        }
+        let (lo, hi) = wit_contracts::ast::function_window(
+            self.start_line,
+            self.end_line,
+            self.match_line,
+            self.lines.len() / 2,
+        )
+        .expect("a function excerpt always contains its hit");
+        function.truncated = true;
+        self.lines
+            .retain(|line| (lo..=hi).contains(&line.line_number));
+        self.start_line = lo;
+        self.end_line = hi;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coverage::QueryStatus::*;
+
+    fn fixture(files: &[(&str, &str)]) -> (WitOperations, String) {
+        let tree = files
+            .iter()
+            .enumerate()
+            .map(|(i, (path, text))| {
+                json!({
+                    "type":"blob", "path":path, "sha":format!("blob-{i}"),
+                    "size":if path.starts_with("large") { 5_000_000 } else { text.len() }
+                })
+            })
+            .collect::<Vec<_>>();
+        let snap = snapshot_from_tree_json(
+            Arc::new(ReqwestGitHubClient::new("http://127.0.0.1:9", None).unwrap()),
+            "o/r",
+            "main",
+            "abc",
+            "tree",
+            &json!({"tree":tree}).to_string(),
+            MemoryBackendLimits::default(),
+        )
+        .unwrap();
+        for (i, (path, text)) in files.iter().enumerate() {
+            if !path.starts_with("large") {
+                snap.preload_blob(format!("blob-{i}"), text.as_bytes().to_vec())
+                    .unwrap();
+            }
+        }
+        let ops = WitOperations::with_backend(CliSnapshotBackend::Memory);
+        let id = snapshot_id("o/r", "abc");
+        ops.publish_snapshot(
+            &OperationContext::default(),
+            id.clone(),
+            SnapshotRecord::Memory {
+                snapshot: Arc::new(snap),
+                snapshot_id: id.clone(),
+            },
+        )
+        .unwrap();
+        (ops, id)
+    }
+
+    #[tokio::test]
+    async fn every_first_hit_precedes_repeats_across_item_and_byte_boundaries() {
+        let (ops, id) = fixture(&[
+            ("a", &"timeout\n".repeat(25)),
+            ("b", "retry timeout\nretry\n"),
+        ]);
+        let context = OperationContext::default();
+        for (count, bytes) in [(20, 65536), (1, 4096), (10, 1200)] {
+            let mut args = SearchCodeArgs {
+                snapshot_id: id.clone(),
+                queries: vec!["timeout".into(), "retry".into(), "absent".into()],
+                max_results: Some(count),
+                max_bytes: Some(bytes),
+                context_lines: Some(0),
+                ..Default::default()
+            };
+            let mut hits = Vec::new();
+            loop {
+                let page = ops.search_code(&context, args.clone()).await.unwrap();
+                assert_eq!(
+                    serde_json::to_vec(&page).unwrap().len(),
+                    page.budget.serialized_bytes
+                );
+                assert!(page.budget.serialized_bytes <= bytes);
+                assert!(!page.items.is_empty());
+                let coverage = page.coverage.unwrap();
+                assert_eq!(coverage.complete, !page.has_more);
+                if hits.is_empty() {
+                    let second = if page.returned_items > 1 {
+                        Matched
+                    } else {
+                        Pending
+                    };
+                    assert_eq!(coverage.query_status, [Matched, second, NoMatch]);
+                    if count == 20 {
+                        assert_eq!(page.returned_items, 20);
+                    }
+                    if bytes == 1200 {
+                        assert!(page.returned_items < count);
+                    }
+                }
+                hits.extend(
+                    page.items
+                        .into_iter()
+                        .map(|i| (i.path, i.match_line, i.query)),
+                );
+                assert!(hits.len() <= 28);
+                if !page.has_more {
+                    break;
+                }
+                args.cursor = page.next_cursor;
+                assert!(args.cursor.is_some());
+                let mut changed = args.clone();
+                changed.function_context = true;
+                assert!(
+                    ops.search_code(&context, changed)
+                        .await
+                        .unwrap_err()
+                        .contains("cursor")
+                );
+            }
+            let mut expected = (1..=25)
+                .map(|line| ("a".into(), line, "timeout".into()))
+                .collect::<Vec<_>>();
+            expected.insert(1, ("b".into(), 1, "retry".into()));
+            expected.extend([
+                ("b".into(), 1, "timeout".into()),
+                ("b".into(), 2, "retry".into()),
+            ]);
+            assert_eq!(hits, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_repeat_buffer_still_finds_late_terms_and_resumes_in_order() {
+        let text = format!("timeout {}\n", "x".repeat(350)).repeat(15);
+        let (ops, id) = fixture(&[("a", &text), ("b", "retry")]);
+        let mut args = SearchCodeArgs {
+            snapshot_id: id,
+            queries: vec!["timeout".into(), "retry".into()],
+            max_bytes: Some(1800),
+            max_results: Some(1000),
+            context_lines: Some(0),
+            ..Default::default()
+        };
+        let mut hits = Vec::new();
+        loop {
+            let page = ops
+                .search_code(&OperationContext::default(), args.clone())
+                .await
+                .unwrap();
+            if hits.is_empty() {
+                assert_eq!(page.items[1].query, "retry");
+                assert!(page.has_more);
+            }
+            hits.extend(
+                page.items
+                    .into_iter()
+                    .map(|item| (item.path, item.match_line)),
+            );
+            assert!(hits.len() <= 16);
+            args.cursor = page.next_cursor;
+            if args.cursor.is_none() {
+                break;
+            }
+        }
+        let mut expected = (1..=15)
+            .map(|line| ("a".to_string(), line))
+            .collect::<Vec<_>>();
+        expected.insert(1, ("b".to_string(), 1));
+        assert_eq!(hits, expected);
+    }
+
+    #[tokio::test]
+    async fn exhausting_an_ast_file_limit_is_distinct_from_finishing_a_page() {
+        let (ops, id) = fixture(&[("a.rs", "fn one() {}"), ("b.rs", "fn two() {}")]);
+        for (limit, stopped) in [(1, true), (2, false)] {
+            let args = AstArgs {
+                snapshot_id: id.clone(),
+                name: Some("missing".into()),
+                max_files: Some(limit),
+                ..Default::default()
+            };
+            let page = ops.ast(&OperationContext::default(), args).await.unwrap();
+            assert!(!page.has_more && page.items.is_empty());
+            let coverage = page.coverage.unwrap();
+            assert_eq!(coverage.complete, !stopped);
+            assert_eq!(coverage.file_limit_reached, stopped);
+        }
+    }
+
+    #[tokio::test]
+    async fn scoped_gaps_distinguish_unknown_from_absent_without_fetching_large_blobs() {
+        let (ops, id) = fixture(&[
+            ("large.rs", ""),
+            ("binary.rs", "x\0"),
+            ("src.rs", "fn hit() {}"),
+            ("large.py", ""),
+        ]);
+        let context = OperationContext::default();
+        let mut args = SearchCodeArgs {
+            snapshot_id: id.clone(),
+            queries: vec!["absent".into(), "gone".into()],
+            glob: Some("*.rs".into()),
+            ..Default::default()
+        };
+        let page = ops.search_code(&context, args.clone()).await.unwrap();
+        assert!(!page.has_more && page.items.is_empty());
+        let text = crate::mcp_text::agent_text(&json!(page));
+        assert!(text.contains("incomplete search") && text.contains("show_skipped"));
+        assert!(!text.contains("large.rs"));
+        let coverage = page.coverage.unwrap();
+        assert!(!coverage.complete);
+        assert_eq!(coverage.query_status, [Unknown, Unknown]);
+        assert_eq!((coverage.oversized, coverage.binary), (1, 1));
+        args.show_skipped = true;
+        let page = ops.search_code(&context, args.clone()).await.unwrap();
+        let details = &page.coverage.as_ref().unwrap().skipped_paths;
+        assert_eq!(
+            details.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
+            ["binary.rs", "large.rs"]
+        );
+        assert!(
+            crate::mcp_text::agent_text(&json!(page)).contains("skipped (oversized): large.rs")
+        );
+        args.exclude = vec!["binary.rs".into(), "large.rs".into()];
+        let coverage = ops
+            .search_code(&context, args)
+            .await
+            .unwrap()
+            .coverage
+            .unwrap();
+        assert!(coverage.complete);
+        assert_eq!(coverage.query_status, [NoMatch, NoMatch]);
+        let page = ops
+            .ast(
+                &context,
+                AstArgs {
+                    snapshot_id: id.clone(),
+                    language: Some("rust".into()),
+                    show_skipped: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.coverage.unwrap().skipped_files, 2);
+        let page = ops
+            .context(
+                &context,
+                ContextArgs {
+                    snapshot_id: id,
+                    queries: vec!["absent".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.coverage.unwrap().skipped_files, 3);
+    }
+
+    #[tokio::test]
+    async fn path_details_cannot_overrun_an_empty_page() {
+        let names = (0..25)
+            .map(|n| format!("large-{n}-{}", "a".repeat(120)))
+            .collect::<Vec<_>>();
+        let (ops, id) = fixture(&names.iter().map(|s| (s.as_str(), "")).collect::<Vec<_>>());
+        for bytes in [1024, 65536] {
+            let page = ops
+                .search_code(
+                    &OperationContext::default(),
+                    SearchCodeArgs {
+                        snapshot_id: id.clone(),
+                        queries: vec!["x".into()],
+                        show_skipped: true,
+                        max_bytes: Some(bytes),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(serde_json::to_vec(&page).unwrap().len() <= bytes);
+            let coverage = page.coverage.unwrap();
+            assert!(coverage.paths_truncated && !coverage.complete);
+            assert_eq!(coverage.skipped_files, 25);
+            assert!((1..=20).contains(&coverage.skipped_paths.len()));
+        }
+    }
+
+    #[tokio::test]
+    async fn function_context_keeps_the_match_and_marks_both_kinds_of_cut() {
+        let source = format!(
+            "def outer():\n    def inner():\n{}        return 'needle'\n    return inner()\n",
+            "        pass\n".repeat(70)
+        );
+        let (ops, id) = fixture(&[("f.py", &source), ("x.txt", "needle")]);
+        for bytes in [1200, 65536] {
+            let page = ops
+                .search_code(
+                    &OperationContext::default(),
+                    SearchCodeArgs {
+                        snapshot_id: id.clone(),
+                        queries: vec!["needle".into()],
+                        function_context: true,
+                        max_bytes: Some(bytes),
+                        include_rendered_text: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let item = &page.items[0];
+            let f = item.function.as_ref().unwrap();
+            assert_eq!((&*f.name, f.start_line, f.end_line), ("inner", 2, 73));
+            assert!(f.truncated && page.rendered_text.as_ref().unwrap().contains("truncated"));
+            assert!(
+                item.lines
+                    .iter()
+                    .any(|l| l.line_number == 73 && l.text.contains("needle"))
+            );
+            assert_eq!(item.end_line, 73);
+            if bytes == 1200 {
+                assert!(item.lines.len() < 60 && page.has_more);
+            } else {
+                assert_eq!(item.lines.len(), 60);
+                assert!(page.items[1].function.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn export_pages_keep_both_citations_at_one_pin_and_honor_exclusions() {
+        let (ops, id) = fixture(&[
+            (
+                "pkg/__init__.py",
+                "\nfrom .helpers import send as redirect\n",
+            ),
+            (
+                "pkg/helpers.py",
+                "class App:\n    def redirect(self): pass\n\ndef send():\n    return 1\n",
+            ),
+        ]);
+        let context = OperationContext::default();
+        let mut args = AstArgs {
+            snapshot_id: id,
+            export: Some("redirect".into()),
+            path: Some("pkg/__init__.py".into()),
+            max_items: Some(1),
+            ..Default::default()
+        };
+        let first = ops.ast(&context, args.clone()).await.unwrap();
+        assert!(first.has_more);
+        assert_eq!(first.items[0].start_line, 2);
+        assert_eq!(first.items[0].kind, "export");
+        args.cursor = first.next_cursor;
+        let second = ops.ast(&context, args.clone()).await.unwrap();
+        assert!(!second.has_more);
+        let item = &second.items[0];
+        assert_eq!(item.commit_sha, first.items[0].commit_sha);
+        assert_ne!(item.blob_sha, first.items[0].blob_sha);
+        assert_eq!(
+            (&*item.path, &*item.name, item.start_line, item.end_line),
+            ("pkg/helpers.py", "send", 4, 5)
+        );
+        args.exclude = vec!["**/helpers.py".into()];
+        assert!(
+            ops.ast(&context, args.clone())
+                .await
+                .unwrap_err()
+                .contains("cursor")
+        );
+        args.cursor = None;
+        let page = ops.ast(&context, args).await.unwrap();
+        assert_eq!(page.items[0].unresolved.as_deref(), Some("excluded module"));
+        assert!(!page.has_more);
+    }
+}

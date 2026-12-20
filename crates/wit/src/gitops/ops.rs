@@ -1,9 +1,14 @@
 use super::cloud;
-use crate::operation_context::{OperationContext, command_output};
+use crate::{
+    ast::Functions,
+    coverage::{ScanReport, SkipReason},
+    operation_context::{OperationContext, command_output},
+};
 use anyhow::Context;
 use fs2::FileExt;
 use gix::{Repository, bstr::ByteSlice};
 use globset::{Glob, GlobSet, GlobSetBuilder};
+use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{Searcher, SearcherBuilder, Sink, SinkMatch};
 use ptree::{TreeBuilder, print_tree};
@@ -1334,6 +1339,8 @@ pub struct GrepOptions {
     pub invert_match: bool,
     /// Max matches total (None = unlimited)
     pub max_count: Option<usize>,
+    /// Expand hits to enclosing functions (-W)
+    pub function_context: bool,
     /// Lines of context before match (-B)
     pub before_context: usize,
     /// Lines of context after match (-A)
@@ -1477,7 +1484,11 @@ pub fn search_blob_bytes(
     opts: &GrepOptions,
     remaining: usize,
 ) -> anyhow::Result<Vec<GrepMatch>> {
-    search_with_matcher(path, data, &opts.matcher(pattern)?, opts, remaining)
+    let matcher = opts.matcher(pattern)?;
+    if data.contains(&0) {
+        return Ok(Vec::new());
+    }
+    search_with_matcher(path, data, &matcher, opts, remaining)
 }
 
 pub(crate) fn search_with_matcher(
@@ -1487,7 +1498,7 @@ pub(crate) fn search_with_matcher(
     opts: &GrepOptions,
     remaining: usize,
 ) -> anyhow::Result<Vec<GrepMatch>> {
-    if remaining == 0 || data.contains(&0) {
+    if remaining == 0 {
         return Ok(Vec::new());
     }
     let mut hits = Vec::new();
@@ -1509,7 +1520,7 @@ pub(crate) fn search_with_matcher(
     // A stopped Sink never gets trailing context callbacks. Plan context
     // against the entire source, independently of the regex match limit.
     let offsets = wit_contracts::lines::offsets(data);
-    let windows = wit_contracts::rg::windows(
+    let mut windows = wit_contracts::rg::windows(
         &hits,
         offsets.len() - 1,
         remaining,
@@ -1517,10 +1528,41 @@ pub(crate) fn search_with_matcher(
         opts.after_context,
     )
     .context("search engine returned invalid line numbers")?;
+    let mut labels = BTreeMap::new();
+    if opts.function_context
+        && let Ok(text) = std::str::from_utf8(data)
+    {
+        let functions = Functions::for_file(path, text);
+        // Each hit is also in the ordinary windows, so unsupported languages
+        // and top-level matches retain normal grep output.
+        for &hit in &hits {
+            let line = &data[offsets[hit]..offsets[hit + 1]];
+            let column = matcher.find(line)?.map_or(0, |m| m.start());
+            if let Some(function) = functions.enclosing(hit, column) {
+                let range = function.window(hit);
+                labels.entry(range.0).or_insert(function);
+                windows.push(range);
+            }
+        }
+        windows.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (lo, hi) in windows {
+            if let Some(previous) = merged.last_mut()
+                && lo <= previous.1
+            {
+                previous.1 = previous.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        windows = merged;
+    }
     let mut results = Vec::new();
     let mut hits = hits.into_iter().peekable();
     for (lo, hi) in windows {
-        if !results.is_empty() && (opts.before_context > 0 || opts.after_context > 0) {
+        if !results.is_empty()
+            && (opts.function_context || opts.before_context > 0 || opts.after_context > 0)
+        {
             results.push(GrepMatch {
                 path: path.to_owned(),
                 line_number: 0,
@@ -1528,7 +1570,26 @@ pub(crate) fn search_with_matcher(
                 is_context: true,
             });
         }
+        let mut labeled = HashSet::new();
         for i in lo..hi {
+            if let Some(function) = labels.get(&i)
+                && labeled.insert((function.start_line, function.end_line))
+            {
+                let cut = if function.start_line <= lo || function.end_line > hi {
+                    " (truncated)"
+                } else {
+                    ""
+                };
+                results.push(GrepMatch {
+                    path: path.to_owned(),
+                    line_number: 0,
+                    content: format!(
+                        "{path}:{}-{} {}{cut}",
+                        function.start_line, function.end_line, function.name
+                    ),
+                    is_context: true,
+                });
+            }
             let bytes = &data[offsets[i]..offsets[i + 1]];
             let content = bytes
                 .strip_suffix(b"\r\n")
@@ -2754,6 +2815,15 @@ pub fn grep_repo_with_options(
     pattern: &str,
     opts: &GrepOptions,
 ) -> anyhow::Result<GrepResult> {
+    grep_repo_with_report(repo, pattern, opts, &mut ScanReport::default())
+}
+
+pub fn grep_repo_with_report(
+    repo: &gix::Repository,
+    pattern: &str,
+    opts: &GrepOptions,
+    report: &mut ScanReport,
+) -> anyhow::Result<GrepResult> {
     let matcher = opts.matcher(pattern)?;
     let selects = opts.selector()?;
     let tree = repo.head_commit()?.tree()?;
@@ -2789,11 +2859,16 @@ pub fn grep_repo_with_options(
 
         // Early exit if we've hit max count
         if remaining == 0 {
+            report.stopped = true;
             break;
         }
 
         let object = repo.find_object(entry.oid)?;
         let blob = object.into_blob();
+        if blob.data.contains(&0) {
+            report.skip(&path, SkipReason::Binary);
+            continue;
+        }
         let file_match_list = search_with_matcher(&path, &blob.data, &matcher, opts, remaining)?;
         let match_count = file_match_list.iter().filter(|m| !m.is_context).count();
 
@@ -2806,6 +2881,10 @@ pub fn grep_repo_with_options(
                 all_matches.extend(file_match_list);
             }
             total_match_count += match_count;
+            if opts.max_count == Some(total_match_count) {
+                report.stopped = true;
+                break;
+            }
         }
     }
 
@@ -2874,6 +2953,16 @@ pub fn walk_text_blobs_filtered(
     repo: &gix::Repository,
     opts: &BlobWalkOptions,
     accepts: impl Fn(&str) -> bool,
+    visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    walk_text_blobs_with_report(repo, opts, accepts, &mut ScanReport::default(), visit)
+}
+
+pub fn walk_text_blobs_with_report(
+    repo: &gix::Repository,
+    opts: &BlobWalkOptions,
+    accepts: impl Fn(&str) -> bool,
+    report: &mut ScanReport,
     mut visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<()> {
     let ignore_matcher = IgnoreMatcher::new(&opts.ignore)?;
@@ -2890,12 +2979,15 @@ pub fn walk_text_blobs_filtered(
         let object = repo.find_object(oid)?;
         let blob = object.into_blob();
         if opts.max_bytes > 0 && blob.data.len() > opts.max_bytes {
+            report.skip(&path, SkipReason::Oversized);
             continue;
         }
         if blob.data.find_byte(0).is_some() {
+            report.skip(&path, SkipReason::Binary);
             continue;
         }
         let Ok(text) = std::str::from_utf8(&blob.data) else {
+            report.skip(&path, SkipReason::Binary);
             continue;
         };
         if !visit(&path, text)? {
@@ -5038,6 +5130,29 @@ mod tests {
         assert!(matcher.is_ignored("assets/logo.png"));
         assert!(matcher.is_ignored("logo.png"));
         assert!(!matcher.is_ignored("assets/logo.svg"));
+    }
+
+    #[test]
+    fn function_context_merges_overlapping_cuts_and_counts_only_hits() {
+        let source = format!(
+            "fn long() {{\n{}    hit();\n    hit();\n{} }}\n",
+            "    step();\n".repeat(40),
+            "    step();\n".repeat(40)
+        );
+        let options = GrepOptions {
+            function_context: true,
+            ..Default::default()
+        };
+        let rows = search_blob_bytes("lib.rs", source.as_bytes(), "hit", &options, 2).unwrap();
+        assert_eq!(rows.iter().filter(|row| !row.is_context).count(), 2);
+        assert_eq!(rows.iter().filter(|row| row.line_number == 0).count(), 1);
+        assert_eq!(rows[0].content, "lib.rs:1-84 long (truncated)");
+        assert_eq!(rows.len(), 62);
+        assert!(
+            rows[1..]
+                .windows(2)
+                .all(|w| w[0].line_number + 1 == w[1].line_number)
+        );
     }
 
     // ==================== GrepOptions Builder Tests ====================

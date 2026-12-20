@@ -223,6 +223,32 @@ const hit = await repo.readSymbol("src/widgets/block.rs", "Block", { kind: "impl
 
 Every evidence item includes the repository, immutable commit, path, blob identity, and applicable line range. Collection responses are structured, use a 64 KiB default whole-response budget, and return `next_cursor` whenever `has_more` is true. A cursor is bound to the tool, snapshot, and normalized arguments; changing any of them returns an error instead of silently mixing result sets.
 
+For a question about both timeouts and retries, send separate expressions in
+one `wit_search_code` call, for example `{"snapshot_id":"owner/repo@main",
+"queries":["timeout","retry"],"path_prefix":"src"}`. The first hit for
+each expression comes before repeats. Both groups retain file and line
+order. The default page holds up to 20 hits with two context lines.
+
+- `coverage.query_status` follows input order for multi-query searches.
+  `matched` means a hit appeared on this or a previous page. `pending`
+  means its first hit is still ahead. `no_match` means a complete scan
+  found none. `unknown` means gaps prevent that conclusion.
+- Check `coverage.complete` before claiming absence. Follow `next_cursor` for
+  remaining results. Even a final page can have `skipped_files` or reach
+  `max_files`. Request `show_skipped: true` on search, context or AST scans
+  for up to 20 paths and reasons. Narrow the scope if `paths_truncated`
+  is true. The counts cover eligible files encountered up to the scan stop.
+- Set `function_context: true` on `wit_search_code` to include the enclosing
+  function. `function.start_line` and `function.end_line` identify the full
+  definition even when `function.truncated` is true. Use `wit_read` for any
+  missing lines. Without an enclosing function, ordinary line context applies.
+- Pass `{"path":"src/flask/__init__.py","export":"redirect"}` with the
+  Flask snapshot ID to `wit_ast` for the public binding and its definition.
+  Each item carries its own file and line range. Check `unresolved` before
+  citing an implementation.
+
+The same options work with Code Mode's `searchCode`, `context` and `ast`.
+
 Direct MCP is the default and the recommended mode for a simple operation such as one open, list,
 search, or read. It exposes eight typed tools directly, so existing client configurations continue
 to work unchanged. Code Mode is experimental and is intended for bounded composition where one
@@ -619,12 +645,45 @@ Omit `--source` for an outline or add `--json` to the outline for metadata.
 The supported languages are Rust, Python, JavaScript, TypeScript, TSX, Go,
 Java and C. Use `rg` for other languages and for references.
 
+For a Python public API, pass one entry module and an exact name. For example,
+this command follows Flask's public binding to its helper at the same commit.
+
+```bash
+wit ast symbols --export redirect pallets/flask src/flask/__init__.py \
+  --ref 49943b5a94413a530761350f04e896f76e8d620e --backend memory
+```
+
+The first citation is `src/flask/__init__.py:18`. The implementation is
+`src/flask/helpers.py:254-278`. Add `--json` for the ordered chain.
+Wit follows explicit `from … import …` statements and aliases to top-level
+definitions, including relative imports and same-package imports in root or
+`src/` layouts. It reads up to 12 files, or fewer with `--max-files`.
+Dynamic bindings, ambiguous targets, exclusions and cycles are unresolved.
+No Python code is executed.
+
 ### rg
 
 `wit grep` is an alias for `wit rg`. Both recurse by default. Add `--heading`
 to print each path once, with `N:` for matches and `N-` for context. `-m` counts matches
 across the repository in path order. Overlapping context appears once and
 `-A` still includes lines after the last permitted match.
+
+Use `-W` to see why a message appears. This search returns Cobra's
+`findSuggestions` method, including the earlier `DisableSuggestions` check.
+
+```bash
+wit rg -W 'Did you mean this' spf13/cobra command.go \
+  --ref 27be41434d8149d6d08273b751ec070ad9bf6479 --backend memory
+```
+
+For languages supported by `ast`, Wit includes up to 60 lines of the innermost
+function or method per hit. A truncated excerpt keeps the hit and identifies
+the full range. Other hits retain ordinary line context.
+
+`rg` and `ast` warn on stderr when a scan skips oversized or non-text files,
+including when stdout is empty. Add `--show-skipped` for the paths and reasons.
+Paths removed by filters do not count. An empty partial scan cannot establish
+that a setting is absent. Network and API failures still fail the command.
 
 Search file contents (ripgrep-style). Pass the repository with `-r` / `--repo` (`owner/repo`). Use `-l` to find files, `-g` to filter by type.
 
@@ -653,6 +712,8 @@ and `!*.rs` to exclude Rust files. Invalid patterns report an error.
 | `-w` | `--word-regexp` | Match whole words only |
 | `-v` | `--invert-match` | Show non-matching lines |
 | `-m` | `--max-count` | Maximum matches to show; omit for unlimited, use `0` for no matches |
+| `-W` | `--function-context` | Show the enclosing function or method with its line range |
+|      | `--show-skipped` | List skipped files and reasons on stderr |
 | `-C` | `--context` | Lines of context before and after matches |
 | `-B` | `--before-context` | Lines of context before matches |
 | `-A` | `--after-context` | Lines of context after matches |

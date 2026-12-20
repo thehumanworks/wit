@@ -136,4 +136,11 @@ pub fn windows(hits: &[usize], total: usize, limit: usize, before: usize, after:
     Some(w)
 }
 
+/// A negative answer requires both full scan coverage and a final page.
+pub fn complete(has_more: bool, stopped: bool, skipped: usize) -> (yes: bool)
+    ensures yes <==> !has_more && !stopped && skipped == 0,
+{
+    !has_more && !stopped && skipped == 0
+}
+
 } // verus!

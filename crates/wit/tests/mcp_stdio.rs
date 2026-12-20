@@ -417,6 +417,31 @@ async fn wit_mcp_v2_snapshot_provenance_pagination_and_replay() -> anyhow::Resul
             second_search_page["items"][0]["match_line"]
         );
 
+        let balanced = call_tool_json(
+            &client,
+            "wit_search_code",
+            object!({
+                "snapshot_id": snapshot_id,
+                "queries": ["high match", "demo"],
+                "max_results": 2,
+                "function_context": true
+            }),
+        )
+        .await?;
+        assert_eq!(balanced["items"][0]["query"], "high match");
+        assert_eq!(balanced["items"][1]["query"], "demo");
+        assert_eq!(balanced["items"][1]["function"]["name"], "demo");
+        assert_eq!(
+            balanced["coverage"]["query_status"],
+            json!(["matched", "matched"])
+        );
+        assert_eq!(balanced["coverage"]["complete"], false);
+        assert_eq!(balanced["has_more"], true);
+        assert_eq!(
+            balanced["budget"]["serialized_bytes"],
+            serde_json::to_vec(&balanced)?.len()
+        );
+
         let high_match = call_tool_json(
             &client,
             "wit_search_code",
