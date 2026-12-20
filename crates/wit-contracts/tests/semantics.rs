@@ -380,3 +380,22 @@ fn build_conditions_match_every_possible_completion_of_unset_tags() {
         }
     }
 }
+
+#[test]
+fn directory_coverage_and_expansion_respect_both_boundaries() {
+    use wit_contracts::navigation::{complete_tree, descend};
+    for count in COUNTS {
+        for cap in COUNTS {
+            assert!(!complete_tree(true, count, cap));
+            assert_eq!(complete_tree(false, count, cap), (0..=cap).contains(&count));
+            for level in COUNTS {
+                for depth in COUNTS {
+                    assert!(!descend(false, level, depth, count, cap));
+                    let room_for_child = level.checked_add(1).is_some_and(|n| n <= depth)
+                        && count.checked_add(1).is_some_and(|n| n <= cap);
+                    assert_eq!(descend(true, level, depth, count, cap), room_for_child);
+                }
+            }
+        }
+    }
+}

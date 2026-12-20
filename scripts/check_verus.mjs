@@ -61,6 +61,8 @@ function verify(dir, negative) {
 
 const wrong = {
   "navigation::session_read": "true",
+  "navigation::complete_tree": "count <= cap",
+  "navigation::descend": "directory && level <= depth && seen < limit",
   "navigation::example": "Some(0)",
   "navigation::frame": "Some((0, total))",
   "navigation::evidence": "(Role::Setting, 0)",

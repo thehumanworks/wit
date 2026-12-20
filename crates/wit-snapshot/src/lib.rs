@@ -22,12 +22,12 @@ pub mod wasm_abi;
 pub use error::{SnapshotError, SnapshotResult};
 #[cfg(target_arch = "wasm32")]
 pub use fetch::FetchGitHubClient;
-#[cfg(feature = "http")]
-pub use memory::ReqwestGitHubClient;
 pub use memory::{
     GitHubHttpClient, MemoryBackend, MemoryBackendLimits, MemorySnapshot, WalkEntry,
     snapshot_from_tree_json,
 };
+#[cfg(feature = "http")]
+pub use memory::{MemoryPin, ReqwestGitHubClient};
 pub use search_path::{DEFAULT_SEARCH_PER_PAGE, form_encode, search_repositories_path};
 pub use types::{DirEntry, EntryKind, FileContent, SnapshotProvenance, TreeEntry, TreeView};
 

@@ -12,6 +12,21 @@ pub fn session_read(repo: &str, bound: &str, requested: &[u8], pinned: &[u8]) ->
     repo == bound && crate::refs::same_commit(requested, pinned)
 }
 
+/// GitHub can truncate even a small response. A local cap is inclusive.
+pub fn complete_tree(truncated: bool, count: usize, cap: usize) -> (ok: bool)
+    ensures ok <==> !truncated && count <= cap,
+{
+    !truncated && count <= cap
+}
+
+/// A directory just emitted is expanded only when a child could still
+/// contribute to the requested prefix (including pagination lookahead).
+pub fn descend(directory: bool, level: usize, depth: usize, seen: usize, limit: usize) -> (expand: bool)
+    ensures expand <==> directory && level < depth && seen < limit,
+{
+    directory && level < depth && seen < limit
+}
+
 /// Show exactly the first example for this canonical command path.
 pub fn example(path: &str, entries: &[(&str, &str)]) -> (result: Option<usize>)
     ensures match result {

@@ -15,7 +15,12 @@ pub(super) fn request(
     let mut variables = json!({"owner": owner, "name": name, "rev": reference});
     let mut args = String::new();
     let mut fields = String::new();
+    let mut root = "oid";
     for (i, path) in paths.iter().enumerate() {
+        if path.is_empty() {
+            root = "oid entries{name type oid size}";
+            continue;
+        }
         // Only locally generated indices enter the query. All user input is data.
         write!(args, ",$p{i}:String!").unwrap();
         write!(
@@ -28,7 +33,7 @@ pub(super) fn request(
     let query = format!(
         "query($owner:String!,$name:String!,$rev:String!{args}) {{
       repository(owner:$owner,name:$name) {{ isPrivate object(expression:$rev) {{
-        ... on Commit {{ oid tree {{ oid }} {fields} }}
+        ... on Commit {{ oid tree {{ {root} }} {fields} }}
       }} }}
     }}"
     );
@@ -69,12 +74,13 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("HEAD");
-        if paths.len() <= MAX_SCOPED_PATHS
+        let scoped = paths.len() <= MAX_SCOPED_PATHS
             && paths.iter().all(|p| {
                 !p.is_empty()
                     && normalize_repo_path(p) == *p
                     && !p.split('/').any(|part| matches!(part, "." | ".." | ""))
-            })
+            });
+        if scoped
             && let Some(body) = self
                 .client
                 .file_batch(
@@ -104,16 +110,22 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
                 None
             };
             return self
-                .open_tree(
-                    repo.into(),
-                    reference.into(),
-                    commit["oid"].as_str().unwrap().into(),
-                    commit["tree"]["oid"].as_str().unwrap().into(),
-                    subtree,
-                )
+                .open_tree(provenance(commit, repo, reference), subtree)
                 .await;
         }
-        self.open(repo, branch).await
+        if !scoped || paths.is_empty() {
+            return self.open(repo, branch).await;
+        }
+        let provenance = self.resolve(repo, branch).await?;
+        let pin = self.resolved_pin(provenance.clone());
+        match pin.select(paths.to_vec()).await {
+            // Preserve global typo suggestions where a full tree is available.
+            Err(SnapshotError::MissingPath(path)) => match self.open_tree(provenance, None).await {
+                Err(SnapshotError::OversizedTree(_)) => Err(SnapshotError::MissingPath(path)),
+                result => result,
+            },
+            result => result,
+        }
     }
 }
 
@@ -148,7 +160,7 @@ impl ReqwestGitHubClient {
     }
 }
 
-fn checked_commit<'a>(
+pub(super) fn checked_commit<'a>(
     body: &'a Value,
     reference: &str,
     repo: &str,
@@ -173,6 +185,19 @@ fn checked_commit<'a>(
     Ok(Some(commit))
 }
 
+pub(super) fn provenance(commit: &Value, repo: &str, reference: &str) -> SnapshotProvenance {
+    let sha = commit["oid"].as_str().unwrap();
+    SnapshotProvenance {
+        repo: repo.into(),
+        requested_ref: reference.into(),
+        resolved_ref: sha.into(),
+        commit_sha: sha.into(),
+        tree_sha: commit["tree"]["oid"].as_str().unwrap().into(),
+        backend: "memory".into(),
+        cache_state: "memory".into(),
+    }
+}
+
 fn complete_blob(blob: &Value, limit: u64) -> Option<(&str, &str)> {
     let text = blob["text"].as_str()?;
     let oid = blob["oid"].as_str()?;
@@ -192,8 +217,6 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
         paths: &[String],
         commit: &Value,
     ) -> SnapshotResult<Option<MemorySnapshot<C>>> {
-        let sha = commit["oid"].as_str().unwrap();
-        let tree = commit["tree"]["oid"].as_str().unwrap();
         let mut nodes = BTreeMap::new();
         let mut blobs = BlobCache::new(self.limits.memory_budget_bytes);
         for (i, path) in paths.iter().enumerate() {
@@ -257,17 +280,9 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
         Ok(Some(MemorySnapshot {
             client: Arc::clone(&self.client),
             limits: self.limits.clone(),
-            provenance: SnapshotProvenance {
-                repo: repo.into(),
-                requested_ref: reference.into(),
-                resolved_ref: sha.into(),
-                commit_sha: sha.into(),
-                tree_sha: tree.into(),
-                backend: "memory".into(),
-                cache_state: "memory".into(),
-            },
+            provenance: provenance(commit, repo, reference),
             nodes,
-            blobs: Mutex::new(blobs),
+            blobs: Arc::new(Mutex::new(blobs)),
         }))
     }
 }

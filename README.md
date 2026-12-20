@@ -468,7 +468,9 @@ are `rg`, `ls`, `tree`, `cat`, `head`, `tail`, `ast` and read-only `sed`.
 No shell expansion, local script files or nested stdin readers. Put
 `--ignore` on the session to exclude paths throughout the investigation.
 
-The file index and an 8 MiB blob cache live in RAM. Evicted files can be
+Without a scope, the session loads directories on demand. A repository-wide
+search requests the complete tree and fails explicitly if GitHub truncates it.
+The directory index and an 8 MiB blob cache live in RAM. Evicted files can be
 fetched again at the same commit. EOF or a command error ends the session.
 Start another to refresh. Independent processes keep their own caches.
 
@@ -583,7 +585,7 @@ globs to reduce transfers. The memory backend still downloads entire
 selected files before slicing them. Use `wit session` to share the index
 and cached files across reads in the same process.
 
-Memory covers `tree` / `ls` / `cat` / `rg` / `sed` / `head` / `tail` / `ast` (including `--ref`, `--ignore`, `-l`, and `-n` where those flags apply). `wit cache --backend memory` pins/opens the in-memory snapshot (tree only, with the commit to reuse via `--ref`) instead of cloning. `wit branches --backend memory` lists branches via the GitHub API. `wit search` always uses the GitHub REST API and never needs the disk cache.
+Memory covers `tree` / `ls` / `cat` / `rg` / `sed` / `head` / `tail` / `ast` (including `--ref`, `--ignore`, `-l`, and `-n` where those flags apply). `wit cache --backend memory` resolves the commit to reuse via `--ref` instead of cloning. `wit branches --backend memory` lists branches via the GitHub API. `wit search` always uses the GitHub REST API and never needs the disk cache.
 
 Pass the repository as a positional `owner/repo` or with `-r/--repo` (if both are given they must match):
 
@@ -613,13 +615,22 @@ wit tree octocat/Hello-World --backend memory
 
 ### ls
 
-List directory contents (non-recursive). Unlike `tree`, shows only immediate children. Pass the repository with `-r` / `--repo` (`owner/repo`). Use `-l` for file sizes.
+List immediate children. Pass the repository with `-r` / `--repo` (`owner/repo`). Use `-l` for file sizes.
 
 ```bash
 wit ls -r ratatui/ratatui                    # List repo root
 wit ls -r ratatui/ratatui src/widgets        # List a subdirectory
 wit ls -l -r ratatui/ratatui src             # With line counts and token estimates
 ```
+
+For a large public repository, start with `wit ls --backend memory torvalds/linux`.
+The native CLI requests a single level, so GitHub's recursive tree limit
+doesn't block browsing. For a nested path it can fetch the directory directly
+with a GitHub.com login, or follow the parent directories over REST. A
+submodule is labelled and never followed. An incomplete directory produces
+an error. For MCP use `wit_list` with `depth: 1` and `format: "paths"`.
+Follow `next_cursor` while `has_more` is true. A later search uses its own
+scope at the same commit.
 
 ### cat
 

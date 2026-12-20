@@ -13,7 +13,7 @@ description: >
 
 `wit` caches GitHub repos as shallow bare clones under `$TMPDIR/.wit/cache` (override with `WIT_CACHE_DIR`) and exposes Unix-style commands to explore them without a full clone.
 
-For public repositories without a clone, set `WIT_SNAPSHOT_BACKEND=memory` or pass `--backend memory`. Supply known paths together. Pin later calls with `--ref SHA` from stderr. Use `wit COMMAND -h` for one example and `--help` for all flags.
+For public repositories without a clone, set `WIT_SNAPSHOT_BACKEND=memory` or pass `--backend memory`. On huge repos, start with `wit ls --backend memory owner/repo` or `wit_list` with depth 1. Narrow searches to the folder you need. Supply known paths together. Pin later calls with `--ref SHA` from stderr. Use `wit COMMAND -h` for one example and `--help` for all flags.
 
 For repeated reads, pipe one quoted command per line into `wit session owner/repo [--ref REF] [--scope DIR]`. Omit the repository on each line. Paths stay repo-relative. The session shares files in RAM until EOF or an error. Read the commit from stderr.
 

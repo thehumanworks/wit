@@ -310,7 +310,7 @@ mod tests {
             &OperationContext::default(),
             id.clone(),
             SnapshotRecord::Memory {
-                snapshot: Arc::new(snap),
+                snapshot: Arc::new(wit_snapshot::MemoryPin::from_snapshot(snap)),
                 snapshot_id: id.clone(),
             },
         )

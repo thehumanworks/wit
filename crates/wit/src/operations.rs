@@ -24,7 +24,7 @@ use std::{
 };
 use tempfile::TempDir;
 use wit_snapshot::{
-    EntryKind, MemoryBackend, MemorySnapshot, RepoSnapshot, ReqwestGitHubClient, SnapshotBackend,
+    EntryKind, MemoryBackend, MemoryPin, MemorySnapshot, RepoSnapshot, ReqwestGitHubClient,
     SnapshotError,
 };
 #[cfg(test)]
@@ -102,7 +102,7 @@ impl WitOperations {
         }
     }
 
-    fn snapshot(&self, snapshot_id: &str) -> Result<SnapshotHandle, String> {
+    fn snapshot(&self, snapshot_id: &str) -> Result<SnapshotHandle<Pin>, String> {
         let snapshots = self
             .snapshots
             .lock()
@@ -125,7 +125,7 @@ impl WitOperations {
         &self,
         context: &OperationContext,
         snapshot_id: &str,
-    ) -> Result<SnapshotHandle, String> {
+    ) -> Result<SnapshotHandle<Pin>, String> {
         if let Ok(handle) = self.snapshot(snapshot_id) {
             return Ok(handle);
         }
@@ -661,6 +661,7 @@ fn walk_tree(
             let kind = match entry.kind {
                 wit_snapshot::EntryKind::File => "blob",
                 wit_snapshot::EntryKind::Dir => "tree",
+                wit_snapshot::EntryKind::Submodule => "commit",
             };
             let tree_entry = TreeEntry {
                 kind: kind.to_string(),
@@ -788,6 +789,7 @@ async fn list_memory_snapshot_window(
         }
         let kind = match entry.kind {
             EntryKind::Dir => "directory",
+            EntryKind::Submodule => "submodule",
             EntryKind::File => "file",
         };
         let lines = if include_metadata && entry.kind == EntryKind::File && !entry.sha.is_empty() {
@@ -2043,7 +2045,7 @@ mod tests {
         operations.snapshots.lock().unwrap().insert(
             id.clone(),
             SnapshotRecord::Memory {
-                snapshot: Arc::new(snap),
+                snapshot: Arc::new(MemoryPin::from_snapshot(snap)),
                 snapshot_id: id.clone(),
             },
         );
@@ -2145,6 +2147,101 @@ mod tests {
             panic!("expected text read");
         };
         assert_eq!(page.text, "hello world");
+    }
+
+    #[tokio::test]
+    async fn memory_alias_survives_listing_pages_and_a_truncated_recursive_scan() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let sha = "a".repeat(40);
+        for (suffix, body) in [
+            ("", json!({"private":false,"default_branch":"main"})),
+            (
+                "/commits/main",
+                json!({"sha":sha,"commit":{"tree":{"sha":"root"}}}),
+            ),
+            (
+                "/git/trees/src",
+                json!({"truncated":false,"tree":[{"path":"lib.rs","type":"blob","sha":"file","size":3}]}),
+            ),
+            (
+                "/git/blobs/file",
+                json!({"encoding":"utf-8","content":"ok\n","size":3}),
+            ),
+        ] {
+            Mock::given(path(format!("/repos/o/r{suffix}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/repos/o/r/git/trees/root"))
+            .respond_with(|request: &wiremock::Request| {
+                let body = if request.url.query().is_some() {
+                    json!({"truncated":true,"tree":[]})
+                } else {
+                    json!({"truncated":false,"tree":[
+                        {"path":"src","type":"tree","sha":"src"},
+                        {"path":"src.rs","type":"blob","sha":"file","size":3},
+                        {"path":"LICENSE","type":"blob","sha":"license","size":4}
+                    ]})
+                };
+                ResponseTemplate::new(200).set_body_json(body)
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let ops = WitOperations::with_memory_github_client(
+            ReqwestGitHubClient::new(server.uri(), None).unwrap(),
+        );
+        let context = OperationContext::default();
+        let mut args = ListArgs {
+            snapshot_id: "o/r@main".into(),
+            depth: Some(2),
+            format: ListFormat::Paths,
+            max_items: Some(2),
+            ..Default::default()
+        };
+        for paths in [["LICENSE", "src"], ["src.rs", "src/lib.rs"]] {
+            let ListResponse::Paths(page) = ops.list(&context, args.clone()).await.unwrap() else {
+                panic!("expected paths");
+            };
+            assert_eq!(page.commit_sha, sha);
+            assert_eq!(page.paths, paths);
+            assert_eq!(page.has_more, args.cursor.is_none());
+            assert_eq!(page.has_more, page.next_cursor.is_some());
+            args.cursor = page.next_cursor;
+        }
+        let error = ops
+            .search_code(
+                &context,
+                SearchCodeArgs {
+                    snapshot_id: args.snapshot_id.clone(),
+                    queries: vec!["ok".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("incomplete listing"), "{error}");
+        let ReadResponse::Text(read) = ops
+            .read(
+                &context,
+                ReadArgs {
+                    snapshot_id: args.snapshot_id,
+                    path: "src/lib.rs".into(),
+                    format: ReadFormat::Text,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected text")
+        };
+        assert_eq!(read.commit_sha, sha);
+        assert_eq!(read.text, "ok");
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -2303,10 +2400,15 @@ mod tests {
         assert_eq!(error, "operation deadline exceeded");
     }
 
-    #[test]
-    fn cancelled_snapshot_clone_returns_stable_error_without_a_record() {
+    #[tokio::test]
+    async fn cancelled_snapshot_clone_returns_stable_error_without_a_record() {
         let (operations, snapshot_id) = operations_with_snapshot();
-        let source = operations.snapshot(&snapshot_id).unwrap();
+        let source = operations
+            .snapshot(&snapshot_id)
+            .unwrap()
+            .load(&OperationContext::default(), View::Index(""))
+            .await
+            .unwrap();
         let cancellation = OperationCancellation::default();
         let context = OperationContext::new(None, cancellation.clone());
         cancellation.cancel();
@@ -2465,7 +2567,7 @@ mod tests {
             &context,
             id.clone(),
             SnapshotRecord::Memory {
-                snapshot: Arc::new(snapshot),
+                snapshot: Arc::new(MemoryPin::from_snapshot(snapshot)),
                 snapshot_id: id.clone(),
             },
         )
@@ -2750,6 +2852,8 @@ impl Default for WitOperations {
     }
 }
 
+type Pin = Arc<MemoryPin<ReqwestGitHubClient>>;
+
 enum SnapshotRecord {
     Disk {
         _temp_dir: TempDir,
@@ -2758,13 +2862,13 @@ enum SnapshotRecord {
         commit_sha: String,
     },
     Memory {
-        snapshot: Arc<MemorySnapshot<ReqwestGitHubClient>>,
+        snapshot: Pin,
         snapshot_id: String,
     },
 }
 
 impl SnapshotRecord {
-    fn handle(&self) -> SnapshotHandle {
+    fn handle(&self) -> SnapshotHandle<Pin> {
         match self {
             Self::Disk {
                 repo_path,
@@ -2789,7 +2893,7 @@ impl SnapshotRecord {
 }
 
 #[derive(Clone)]
-enum SnapshotHandle {
+enum SnapshotHandle<T = Arc<MemorySnapshot<ReqwestGitHubClient>>> {
     Disk {
         repo_path: PathBuf,
         repo: String,
@@ -2797,29 +2901,15 @@ enum SnapshotHandle {
         snapshot_id: String,
     },
     Memory {
-        snapshot: Arc<MemorySnapshot<ReqwestGitHubClient>>,
+        snapshot: T,
         snapshot_id: String,
     },
 }
 
-impl SnapshotHandle {
+impl<T> SnapshotHandle<T> {
     fn snapshot_id(&self) -> &str {
         match self {
             Self::Disk { snapshot_id, .. } | Self::Memory { snapshot_id, .. } => snapshot_id,
-        }
-    }
-
-    fn repo(&self) -> &str {
-        match self {
-            Self::Disk { repo, .. } => repo,
-            Self::Memory { snapshot, .. } => snapshot.provenance().repo.as_str(),
-        }
-    }
-
-    fn commit_sha(&self) -> &str {
-        match self {
-            Self::Disk { commit_sha, .. } => commit_sha,
-            Self::Memory { snapshot, .. } => snapshot.provenance().commit_sha.as_str(),
         }
     }
 
@@ -2831,6 +2921,75 @@ impl SnapshotHandle {
                 "this operation requires the disk snapshot backend; reopen with WIT_SNAPSHOT_BACKEND=disk or omit the memory backend"
                     .to_string(),
             ),
+        }
+    }
+}
+
+enum View<'a> {
+    Listing {
+        base: &'a str,
+        depth: usize,
+        limit: usize,
+    },
+    Index(&'a str),
+}
+
+impl SnapshotHandle<Pin> {
+    /// Materialise only this operation's coverage. Keep the registry pinned
+    /// to the commit, never to a previous operation's partial view.
+    async fn load(
+        self,
+        context: &OperationContext,
+        view: View<'_>,
+    ) -> Result<SnapshotHandle, String> {
+        context.check()?;
+        Ok(match self {
+            Self::Disk {
+                repo_path,
+                repo,
+                commit_sha,
+                snapshot_id,
+            } => SnapshotHandle::Disk {
+                repo_path,
+                repo,
+                commit_sha,
+                snapshot_id,
+            },
+            Self::Memory {
+                snapshot: pin,
+                snapshot_id,
+            } => {
+                let snapshot = match view {
+                    View::Listing { base, depth, limit } => {
+                        context.wait(pin.listing(base, depth, limit)).await?
+                    }
+                    View::Index(path) => {
+                        let path = (!path.is_empty()).then(|| path.to_owned());
+                        context.wait(pin.index(path.as_slice())).await?
+                    }
+                }
+                .map_err(snapshot_error)?;
+                SnapshotHandle::Memory {
+                    snapshot,
+                    snapshot_id,
+                }
+            }
+        })
+    }
+}
+
+impl SnapshotHandle {
+    fn repo(&self) -> &str {
+        match self {
+            Self::Disk { repo, .. } => repo,
+            Self::Memory { snapshot, .. } => snapshot.provenance().repo.as_str(),
+        }
+    }
+
+    fn commit_sha(&self) -> &str {
+        match self {
+            Self::Disk { commit_sha, .. } => commit_sha,
+            Self::Memory { snapshot, .. } => snapshot.provenance().commit_sha.as_str(),
         }
     }
 
@@ -3475,7 +3634,7 @@ impl WitOperations {
             Some(requested.as_str())
         };
         let snapshot = context
-            .wait(backend.open(&repo, branch))
+            .wait(backend.pin(&repo, branch))
             .await?
             .map_err(snapshot_error)?;
         context.check()?;
@@ -3668,6 +3827,16 @@ impl WitOperations {
             &fingerprint,
             args.cursor.as_deref(),
         )?;
+        let snapshot = snapshot
+            .load(
+                context,
+                View::Listing {
+                    base: &base_path,
+                    depth,
+                    limit: offset.saturating_add(max_items + 1),
+                },
+            )
+            .await?;
         let items = if snapshot.memory().is_some() {
             list_memory_snapshot_window(
                 context,
@@ -3762,6 +3931,7 @@ impl WitOperations {
             &fingerprint,
             args.cursor.as_deref(),
         )?;
+        let snapshot = snapshot.load(context, View::Index(&path_prefix)).await?;
         let filters = SearchPathFilters {
             go_target,
             includes: globs,
@@ -3921,6 +4091,16 @@ impl WitOperations {
             &fingerprint,
             args.cursor.as_deref(),
         )?;
+        let snapshot = snapshot
+            .load(
+                context,
+                View::Index(if args.export.is_some() {
+                    ""
+                } else {
+                    &path_prefix
+                }),
+            )
+            .await?;
 
         let mut report = ScanReport::for_page(args.show_skipped);
         if let Some(public) = args.export.as_deref() {
@@ -4089,6 +4269,7 @@ impl WitOperations {
             &fingerprint,
             args.cursor.as_deref(),
         )?;
+        let snapshot = snapshot.load(context, View::Index(&path)).await?;
         let items = if snapshot.memory().is_some() {
             read_memory_snapshot_window(
                 context,
@@ -4203,6 +4384,7 @@ impl WitOperations {
             &fingerprint,
             args.cursor.as_deref(),
         )?;
+        let snapshot = snapshot.load(context, View::Index("")).await?;
         let filters = SearchPathFilters {
             go_target: None,
             includes: globs,

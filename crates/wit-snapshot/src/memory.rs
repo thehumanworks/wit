@@ -1,11 +1,14 @@
 //! In-memory GitHub snapshot backend.
 //!
-//! Open fetches repository metadata + a recursive git tree over HTTP and holds
-//! the path index in RAM. Blobs are fetched on demand (and optionally cached
-//! under a hard memory budget). No files are written to disk.
+//! Pin a commit and browse directories on demand, or open a recursive
+//! snapshot for a scan. Indexes and bounded blob caches live in RAM.
 
 #[cfg(feature = "http")]
+mod browse;
+#[cfg(feature = "http")]
 mod files;
+#[cfg(feature = "http")]
+pub use browse::MemoryPin;
 
 use crate::{
     DirEntry, EntryKind, FileContent, RepoSnapshot, SnapshotBackend, SnapshotError,
@@ -273,7 +276,7 @@ pub struct MemorySnapshot<C> {
     provenance: SnapshotProvenance,
     /// Full repository-relative paths → node metadata (files and directories).
     nodes: BTreeMap<String, TreeNode>,
-    blobs: Mutex<BlobCache>,
+    blobs: Arc<Mutex<BlobCache>>,
 }
 
 impl<C> MemorySnapshot<C> {
@@ -317,7 +320,7 @@ impl<C> MemorySnapshot<C> {
             limits,
             provenance,
             nodes,
-            blobs: Mutex::new(BlobCache::new(budget)),
+            blobs: Arc::new(Mutex::new(BlobCache::new(budget))),
         }
     }
 
@@ -524,6 +527,17 @@ where
     type Snapshot = MemorySnapshot<C>;
 
     async fn open(&self, repo: &str, branch: Option<&str>) -> SnapshotResult<Self::Snapshot> {
+        let provenance = self.resolve(repo, branch).await?;
+        self.open_tree(provenance, None).await
+    }
+}
+
+impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
+    async fn resolve(
+        &self,
+        repo: &str,
+        branch: Option<&str>,
+    ) -> SnapshotResult<SnapshotProvenance> {
         let (owner, name) = split_owner_repo(repo)?;
         let owner_repo = format!("{owner}/{name}");
 
@@ -564,26 +578,6 @@ where
         let tree_sha = commit.commit.tree.sha.clone();
         let commit_sha = commit.sha;
 
-        let default = requested == repo_meta.default_branch;
-        let mut snapshot = self
-            .open_tree(owner_repo, requested, commit_sha, tree_sha, None)
-            .await?;
-        if default {
-            snapshot.provenance.resolved_ref = format!("refs/heads/{}", repo_meta.default_branch);
-        }
-        Ok(snapshot)
-    }
-}
-
-impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
-    async fn open_tree(
-        &self,
-        owner_repo: String,
-        requested: String,
-        commit_sha: String,
-        tree_sha: String,
-        subtree: Option<(&str, &str)>,
-    ) -> SnapshotResult<MemorySnapshot<C>> {
         if is_full_sha(&requested)
             && !wit_contracts::refs::same_commit(requested.as_bytes(), commit_sha.as_bytes())
         {
@@ -591,17 +585,42 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
                 "GitHub returned commit {commit_sha} for requested commit {requested}"
             )));
         }
-        // A scoped read keeps the root tree in provenance while downloading
-        // just the requested subtree. Restore repository-relative paths.
-        let (prefix, index_sha) = subtree.unwrap_or(("", &tree_sha));
+        let resolved_ref = if requested == repo_meta.default_branch {
+            format!("refs/heads/{requested}")
+        } else if requested.starts_with("refs/") {
+            requested.clone()
+        } else {
+            commit_sha.clone()
+        };
+        Ok(SnapshotProvenance {
+            repo: owner_repo,
+            requested_ref: requested,
+            resolved_ref,
+            commit_sha,
+            tree_sha,
+            backend: "memory".into(),
+            cache_state: "memory".into(),
+        })
+    }
+
+    async fn fetch_tree(
+        &self,
+        provenance: &SnapshotProvenance,
+        index_sha: &str,
+        recursive: bool,
+    ) -> SnapshotResult<GitTree> {
+        let owner_repo = &provenance.repo;
+        let commit_sha = &provenance.commit_sha;
+        // Even ?recursive=0 is recursive on GitHub.
+        let suffix = if recursive { "?recursive=1" } else { "" };
         let (status, tree_body) = self
             .client
             .get_json(&format!(
-                "/repos/{owner_repo}/git/trees/{index_sha}?recursive=1"
+                "/repos/{owner_repo}/git/trees/{index_sha}{suffix}"
             ))
             .await?;
         if status != 200 {
-            return Err(SnapshotError::from_status(status, &tree_body, &owner_repo));
+            return Err(SnapshotError::from_status(status, &tree_body, owner_repo));
         }
         let tree: GitTree = serde_json::from_str(&tree_body)
             .map_err(|err| SnapshotError::Other(format!("decode tree: {err}")))?;
@@ -613,19 +632,46 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
                 "GitHub returned a different tree for {owner_repo}@{commit_sha}"
             )));
         }
-        if tree.truncated {
+        if !recursive && tree.truncated.is_none() {
+            return Err(SnapshotError::Other(
+                "incomplete listing: missing GitHub truncation status".into(),
+            ));
+        }
+        if !wit_contracts::navigation::complete_tree(
+            tree.truncated.unwrap_or_default(),
+            tree.tree.len(),
+            self.limits.max_tree_entries,
+        ) {
+            let why = if tree.truncated == Some(true) {
+                "truncated by GitHub".to_string()
+            } else {
+                format!(
+                    "{} tree entries (max {})",
+                    tree.tree.len(),
+                    self.limits.max_tree_entries
+                )
+            };
+            let advice = if recursive {
+                ". Try a narrower path or a one-level listing"
+            } else {
+                ""
+            };
             return Err(SnapshotError::OversizedTree(format!(
-                "{owner_repo}@{commit_sha} recursive tree is truncated by GitHub; narrow the repo or raise limits out of band"
+                "{owner_repo}@{commit_sha}: incomplete listing ({why}){advice}"
             )));
         }
-        if tree.tree.len() > self.limits.max_tree_entries {
-            return Err(SnapshotError::OversizedTree(format!(
-                "{owner_repo}@{commit_sha} has {} tree entries (max {})",
-                tree.tree.len(),
-                self.limits.max_tree_entries
-            )));
-        }
+        Ok(tree)
+    }
 
+    async fn open_tree(
+        &self,
+        provenance: SnapshotProvenance,
+        subtree: Option<(&str, &str)>,
+    ) -> SnapshotResult<MemorySnapshot<C>> {
+        // A scoped read keeps the root tree in provenance while downloading
+        // just the requested subtree. Restore repository-relative paths.
+        let (prefix, index_sha) = subtree.unwrap_or(("", &provenance.tree_sha));
+        let tree = self.fetch_tree(&provenance, index_sha, true).await?;
         let mut nodes = BTreeMap::new();
         if !prefix.is_empty() {
             nodes.insert(
@@ -648,7 +694,7 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             let kind = match entry.type_.as_str() {
                 "blob" => EntryKind::File,
                 "tree" => EntryKind::Dir,
-                // Skip commits/submodules for this slice.
+                "commit" => EntryKind::Submodule,
                 _ => continue,
             };
             // Ensure ancestor directories exist as explicit nodes for list().
@@ -677,28 +723,12 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             );
         }
 
-        // A /commits/{name} lookup can denote either a branch or a tag.
-        // Do not invent a branch name when only the commit is known.
-        let resolved_ref = if requested.starts_with("refs/") {
-            requested.clone()
-        } else {
-            commit_sha.clone()
-        };
-
         Ok(MemorySnapshot {
             client: Arc::clone(&self.client),
             limits: self.limits.clone(),
-            provenance: SnapshotProvenance {
-                repo: owner_repo,
-                requested_ref: requested,
-                resolved_ref,
-                commit_sha,
-                tree_sha,
-                backend: "memory".to_string(),
-                cache_state: "memory".to_string(),
-            },
+            provenance,
             nodes,
-            blobs: Mutex::new(BlobCache::new(self.limits.memory_budget_bytes)),
+            blobs: Arc::new(Mutex::new(BlobCache::new(self.limits.memory_budget_bytes))),
         })
     }
 }
@@ -720,7 +750,7 @@ where
         self.ensure_path_exists(&base)?;
         if !base.is_empty()
             && let Some(node) = self.nodes.get(&base)
-            && node.kind == EntryKind::File
+            && node.kind != EntryKind::Dir
         {
             return Err(SnapshotError::Other(format!("{base} is not a directory")));
         }
@@ -748,9 +778,9 @@ where
                     name.to_string(),
                     DirEntry {
                         name: name.to_string(),
-                        kind: EntryKind::File,
+                        kind: node.kind,
                         path: full_path.clone(),
-                        blob_sha: Some(node.sha.clone()),
+                        blob_sha: (node.kind == EntryKind::File).then(|| node.sha.clone()),
                         size_bytes: node.size,
                         is_binary: false,
                     },
@@ -769,7 +799,7 @@ where
         if self
             .nodes
             .get(&base)
-            .is_some_and(|node| node.kind == EntryKind::File)
+            .is_some_and(|node| node.kind != EntryKind::Dir)
         {
             return Err(SnapshotError::Other(format!("{base} is not a directory")));
         }
@@ -831,16 +861,17 @@ struct ShaOnly {
 #[derive(Debug, Deserialize)]
 struct GitTree {
     sha: Option<String>,
-    #[serde(default)]
-    truncated: bool,
+    truncated: Option<bool>,
     tree: Vec<GitTreeEntry>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GitTreeEntry {
+    #[serde(alias = "name")]
     path: String,
     #[serde(rename = "type")]
     type_: String,
+    #[serde(alias = "oid")]
     sha: String,
     size: Option<u64>,
 }
@@ -865,7 +896,7 @@ pub fn snapshot_from_tree_json<C: GitHubHttpClient + 'static>(
 ) -> SnapshotResult<MemorySnapshot<C>> {
     let tree: GitTree = serde_json::from_str(tree_json)
         .map_err(|err| SnapshotError::Other(format!("decode tree fixture: {err}")))?;
-    if tree.truncated {
+    if tree.truncated == Some(true) {
         return Err(SnapshotError::OversizedTree(
             "fixture tree is truncated".to_string(),
         ));

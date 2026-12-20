@@ -447,6 +447,8 @@ const memorySources = [
   read("crates/wit/src/snapshot/memory_ops.rs"),
   read("crates/wit/src/snapshot/branches.rs"),
   read("crates/wit-snapshot/src/memory.rs"),
+  read("crates/wit-snapshot/src/memory/browse.rs"),
+  read("crates/wit-snapshot/src/memory/files.rs"),
   body(cliRel, cli, "open_memory_snapshot\\(", "open_memory_snapshot"),
 ].map(stripComments);
 const memoryUsesDisk = memorySources.some((s) => /cache_github_repo|wit_cache_dir|WIT_CACHE_DIR|std::fs::|File::create|create_dir/.test(s));

@@ -21,6 +21,7 @@ This is a Cargo workspace with several crates:
 ### `crates/wit-snapshot/` — no-FS memory snapshots (+ wasm32 fetch client)
 - `src/lib.rs`: `SnapshotBackend` / `RepoSnapshot` traits and shared provenance types.
 - `src/memory.rs`: `MemoryBackend<C: GitHubHttpClient>` — sole no-FS snapshot impl (`open` / `list` / `tree` / `read`).
+- `src/memory/browse.rs` (native HTTP) pins a commit and caches bounded shallow directories for the CLI and MCP. Never publish a listing as a complete scan index.
 - `src/memory/files.rs` (native HTTP) batches explicit CLI reads and filtered scans through GitHub.com GraphQL when authenticated. Use `open_index` for metadata-only reads. A scoped snapshot covers only the requested paths and descendants.
 - `src/fetch.rs` + `src/wasm_abi.rs` (wasm32 only): `FetchGitHubClient` via host `http_get`; exports `open` / `list` / `read` + typed errors.
 - Native `ReqwestGitHubClient` stays behind the `http` feature; wasm32 builds use `--no-default-features` (no reqwest).

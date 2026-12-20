@@ -1,28 +1,26 @@
 //! A finite, stdin-driven investigation. The same command handlers serve
 //! ordinary invocations and session reads. The only shared state is a pinned
-//! index and its bounded blob cache, dropped on EOF.
+//! commit and its bounded directory and blob caches, dropped on EOF.
 use super::{Commands, WitCli, cli_command, execute};
 use anyhow::{Context, Result, ensure};
 use clap::FromArgMatches;
 use std::io::{BufRead, Read, Write};
 use std::sync::Arc;
-use wit_snapshot::{MemoryBackend, MemorySnapshot, RepoSnapshot, ReqwestGitHubClient};
+use wit_snapshot::{MemoryBackend, MemoryPin, MemorySnapshot, RepoSnapshot, ReqwestGitHubClient};
 
 pub(super) type Snapshot = Arc<MemorySnapshot<ReqwestGitHubClient>>;
 
 pub(super) enum Memory {
     Once,
-    Pinned(Snapshot),
+    Pinned(Arc<MemoryPin<ReqwestGitHubClient>>),
 }
 
 impl Memory {
-    pub(super) async fn open(
+    fn bound(
         &self,
         repo: &str,
         reference: Option<&str>,
-        paths: &[String],
-        index_only: bool,
-    ) -> Result<Snapshot> {
+    ) -> Result<Option<&Arc<MemoryPin<ReqwestGitHubClient>>>> {
         if let Self::Pinned(snapshot) = self {
             let pin = snapshot.provenance();
             ensure!(
@@ -34,7 +32,36 @@ impl Memory {
                 ),
                 "command does not match the session repository and commit"
             );
-            return Ok(snapshot.clone());
+            return Ok(Some(snapshot));
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn browser(
+        &self,
+        repo: &str,
+        reference: Option<&str>,
+        path: &str,
+    ) -> Result<Arc<MemoryPin<ReqwestGitHubClient>>> {
+        if let Some(pin) = self.bound(repo, reference)? {
+            return Ok(pin.clone());
+        }
+        let pin = MemoryBackend::from_env()?
+            .pin_at(repo, reference, path)
+            .await?;
+        super::print_memory_provenance(pin.provenance());
+        Ok(Arc::new(pin))
+    }
+
+    pub(super) async fn open(
+        &self,
+        repo: &str,
+        reference: Option<&str>,
+        paths: &[String],
+        index_only: bool,
+    ) -> Result<Snapshot> {
+        if let Some(pin) = self.bound(repo, reference)? {
+            return Ok(pin.index(paths).await?);
         }
         let backend = MemoryBackend::from_env()?;
         let snapshot = if index_only {
@@ -74,16 +101,21 @@ pub(super) async fn run(options: Options, ignore: Vec<String>) -> Result<()> {
             "invalid session directory"
         );
     }
-    let mut snapshot = backend
-        .open_index(
-            &options.repo,
-            options.reference.as_deref(),
-            scope.as_slice(),
-        )
-        .await?;
-    if let Some(dir) = &scope {
-        snapshot.restrict_to_directory(dir)?;
-    }
+    let snapshot = if let Some(dir) = &scope {
+        let mut index = backend
+            .open_index(
+                &options.repo,
+                options.reference.as_deref(),
+                scope.as_slice(),
+            )
+            .await?;
+        index.restrict_to_directory(dir)?;
+        MemoryPin::from_snapshot(index)
+    } else {
+        backend
+            .pin(&options.repo, options.reference.as_deref())
+            .await?
+    };
     let pin = snapshot.provenance();
     let commit = pin.commit_sha.clone();
     ensure!(
@@ -273,7 +305,7 @@ mod tests {
                 REPO,
                 PIN,
                 &[],
-                Memory::Pinned(Arc::new(fresh)),
+                Memory::Pinned(Arc::new(MemoryPin::from_snapshot(fresh))),
             )
             .await
             .unwrap();
@@ -284,7 +316,7 @@ mod tests {
         assert!(snapshot.restrict_to_directory("absent").is_err());
         snapshot.restrict_to_directory("src").unwrap();
         assert!(snapshot.entry("outside.py").is_none());
-        let snap = Arc::new(snapshot);
+        let snap = Arc::new(MemoryPin::from_snapshot(snapshot));
         let run = |input: &str| {
             let input = std::io::Cursor::new(input.as_bytes().to_owned());
             run_commands(input, REPO, PIN, &[], Memory::Pinned(snap.clone()))
@@ -292,7 +324,16 @@ mod tests {
         run(&lines.join("\n")).await.unwrap();
         assert_eq!(transfers().await, (20, 5 * file.len()));
         run("\n# session\nhead src/demo.py\ntail src/demo.py\nls src\ntree src\nsed -n '2p' src/demo.py\n").await.unwrap();
-        assert_eq!(snap.read("src/demo.py").await.unwrap().text, file);
+        assert_eq!(
+            snap.index(&[])
+                .await
+                .unwrap()
+                .read("src/demo.py")
+                .await
+                .unwrap()
+                .text,
+            file
+        );
         for input in [
             "cat outside.py",
             "cat --traceback",

@@ -275,6 +275,7 @@ fn print_ls(entries: &[DirEntry]) {
     for entry in entries {
         match entry.kind {
             EntryKind::Dir => println!("{}/", entry.name),
+            EntryKind::Submodule => println!("{} [submodule]", entry.name),
             EntryKind::File => println!("{}", entry.name),
         }
     }

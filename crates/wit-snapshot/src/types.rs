@@ -19,6 +19,8 @@ pub struct SnapshotProvenance {
 pub enum EntryKind {
     File,
     Dir,
+    /// A gitlink at this commit. Never read or descend into another repository.
+    Submodule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

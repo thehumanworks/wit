@@ -1140,10 +1140,8 @@ fn rg_repo_and_paths(
 async fn open_memory_snapshot(
     repo: &str,
     branch: Option<&str>,
-) -> anyhow::Result<wit_snapshot::MemorySnapshot<wit_snapshot::ReqwestGitHubClient>> {
-    Ok(MemoryBackend::from_env()?
-        .open_paths(repo, branch, &[])
-        .await?)
+) -> anyhow::Result<wit_snapshot::MemoryPin<wit_snapshot::ReqwestGitHubClient>> {
+    Ok(MemoryBackend::from_env()?.pin(repo, branch).await?)
 }
 
 async fn memory_file(
@@ -1249,6 +1247,7 @@ fn print_snapshot_ls(entries: &[DirEntry], long: bool) {
         for entry in entries {
             match entry.kind {
                 EntryKind::Dir => println!("            {}/", entry.name),
+                EntryKind::Submodule => println!("            {} [submodule]", entry.name),
                 EntryKind::File => {
                     if let Some(size) = entry.size_bytes {
                         println!(
@@ -1267,6 +1266,7 @@ fn print_snapshot_ls(entries: &[DirEntry], long: bool) {
         for entry in entries {
             match entry.kind {
                 EntryKind::Dir => println!("{}/", entry.name),
+                EntryKind::Submodule => println!("{} [submodule]", entry.name),
                 EntryKind::File => println!("{}", entry.name),
             }
         }
@@ -2029,8 +2029,15 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     print_ls_entries(&entries, long);
                 }
                 CliSnapshotBackend::Memory => {
-                    let snap = memory
-                        .open(&repo, branch.as_deref(), path.as_slice(), true)
+                    let pin = memory
+                        .browser(
+                            &repo,
+                            branch.as_deref(),
+                            path.as_deref().unwrap_or_default(),
+                        )
+                        .await?;
+                    let snap = pin
+                        .listing(path.as_deref().unwrap_or_default(), 1, usize::MAX)
                         .await?;
                     let entries = snap
                         .list(path.as_deref())
