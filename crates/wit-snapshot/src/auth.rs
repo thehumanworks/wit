@@ -84,10 +84,10 @@ pub fn token(host: &str) -> Option<String> {
         return token.clone();
     }
     environment_token(host, |k| std::env::var(k).ok())
-        .or_else(|| cached_token(host, std::path::Path::new("gh")))
+        .or_else(|| cached_token(host, std::process::Command::new("gh")))
 }
-fn cached_token(host: &str, executable: &std::path::Path) -> Option<String> {
-    let mut child = std::process::Command::new(executable)
+fn cached_token(host: &str, mut gh: std::process::Command) -> Option<String> {
+    let mut child = gh
         .args(["auth", "token", "--hostname", host])
         .env_remove("GH_DEBUG")
         .env_remove("DEBUG")
@@ -149,45 +149,54 @@ mod tests {
         assert!(!error.contains("synthetic-secret"));
         assert!(reject_api_override(Some("  ")).is_ok());
     }
+    // A sibling test can fork while a temporary executable is open for
+    // writing, making exec fail with ETXTBSY. Pass fixture text to an
+    // existing shell. Its positional arguments still exercise the gh call.
+    #[cfg(unix)]
+    fn fake_gh(script: &str) -> std::process::Command {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", script, "gh"]);
+        command
+    }
+
     #[cfg(unix)]
     #[test]
     fn inherited_stdout_does_not_extend_lookup_deadline() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let gh = dir.path().join("gh");
-        std::fs::write(&gh, "#!/bin/sh\nsleep 4 &\nprintf synthetic\n").unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let gh = fake_gh("sleep 4 &\nprintf synthetic\n");
         let start = std::time::Instant::now();
-        assert!(cached_token("git.example", &gh).is_none());
+        assert!(cached_token("git.example", gh).is_none());
         assert!(start.elapsed() < std::time::Duration::from_secs(3));
     }
     #[cfg(unix)]
     #[test]
     fn stalled_local_login_lookup_is_bounded() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let gh = dir.path().join("gh");
-        std::fs::write(&gh, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let gh = fake_gh("exec sleep 30\n");
         let start = std::time::Instant::now();
-        assert!(cached_token("git.example", &gh).is_none());
+        assert!(cached_token("git.example", gh).is_none());
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
     #[cfg(unix)]
     #[test]
     fn local_login_is_host_scoped_and_logout_is_observed() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let gh = dir.path().join("gh");
-        std::fs::write(&gh, "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"auth token --hostname git.example\" ] || exit 1\nprintf synthetic-cached\n").unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let gh = || {
+            let mut command = fake_gh(
+                r#"
+                [ "$1 $2 $3 $4" = "auth token --hostname git.example" ] || exit 1
+                [ ! -f logged-out ] || exit 1
+                printf synthetic-cached
+            "#,
+            );
+            command.current_dir(dir.path());
+            command
+        };
         assert_eq!(
-            cached_token("git.example", &gh).as_deref(),
+            cached_token("git.example", gh()).as_deref(),
             Some("synthetic-cached")
         );
-        assert!(cached_token("other.example", &gh).is_none());
-        std::fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
-        assert!(cached_token("git.example", &gh).is_none());
+        assert!(cached_token("other.example", gh()).is_none());
+        std::fs::write(dir.path().join("logged-out"), "").unwrap();
+        assert!(cached_token("git.example", gh()).is_none());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     #[test]
