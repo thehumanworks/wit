@@ -1,4 +1,4 @@
-Search file contents (ripgrep-style). Use -l to find files, -g to filter by type
+Search file contents
 
 Usage: wit rg [OPTIONS] <PATTERN> [REPO] [PATH]...
        wit rg --files [OPTIONS] [REPO] [PATH]...
@@ -12,9 +12,9 @@ Options:
       --files
           List repository file paths without reading their contents
       --hostname <HOSTNAME>
-          GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
+          GitHub host (overrides GH_HOST and GITHUB_HOST)
       --ignore <PATH|GLOB>
-          Exclude files, directories, or glob patterns (repeatable)
+          Exclude paths or globs (repeatable)
   -r, --repo <REPO>
           Repository in "owner/repo" format
       --ref <REF>
@@ -33,6 +33,10 @@ Options:
           Maximum number of matches to show (-m 0 disables searching, like rg)
   -W, --function-context
           Show the enclosing function or method (up to 60 lines), marking cuts
+      --pair-tests
+          Pair an exact identifier's assignment and use with a test (AST languages)
+      --go-target <OS[/ARCH]>
+          Search production Go files for OS[/ARCH], reporting unresolved build conditions
       --show-skipped
           List skipped files and reasons on stderr alongside the coverage warning
   -C, --context <CONTEXT>
@@ -63,6 +67,8 @@ Options:
 Paths restrict the search to files or directories. Use --files to list paths without reading file bodies or -l to list files containing a match. Line numbers are on by default.
 
 Examples:
+  wit rg --go-target linux/amd64 openFileNolog golang/go src/os
+  wit rg --pair-tests TRAP_HTTP_EXCEPTIONS pallets/flask src tests
   wit rg --files -g '*.rs' owner/repo src
   wit rg --heading -C 3 'fn render' owner/repo src tests
   wit rg -l 'struct.*Frame' -r ratatui/ratatui

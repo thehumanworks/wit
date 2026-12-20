@@ -5,6 +5,7 @@
 
 mod branches;
 mod memory_ops;
+pub(crate) use memory_ops::scan_text;
 
 pub use branches::list_remote_branches_api;
 

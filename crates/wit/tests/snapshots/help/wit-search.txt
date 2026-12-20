@@ -1,11 +1,11 @@
-Find GitHub repositories via the GitHub REST search API
+Find repositories
 
 Usage: wit <search|s> [OPTIONS]
 
 Options:
-      --hostname <HOSTNAME>  GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
+      --hostname <HOSTNAME>  GitHub host (overrides GH_HOST and GITHUB_HOST)
   -p, --pattern <PATTERN>    Optional repository name filter. GitHub treats this as a literal name search, not regex
-      --ignore <PATH|GLOB>   Exclude files, directories, or glob patterns (repeatable)
+      --ignore <PATH|GLOB>   Exclude paths or globs (repeatable)
   -l, --lang <LANG>          Optional GitHub language qualifier
   -q, --query <QUERY>        Additional raw GitHub search terms and qualifiers, passed through as-is
   -n, --limit <LIMIT>        Maximum number of repositories to print (GitHub search caps at 1000) [default: 10]

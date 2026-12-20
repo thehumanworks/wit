@@ -7,12 +7,13 @@ Arguments:
   [REPO|PATH]...  Repository and optional file or directory: `owner/repo [path]`, or just `[path]` when using -r/--repo
 
 Options:
-      --hostname <HOSTNAME>    GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
+      --hostname <HOSTNAME>    GitHub host (overrides GH_HOST and GITHUB_HOST)
   -r, --repo <REPO>            Repository in "owner/repo" format
-      --ignore <PATH|GLOB>     Exclude files, directories, or glob patterns (repeatable)
+      --ignore <PATH|GLOB>     Exclude paths or globs (repeatable)
       --ref <REF>              Branch, tag, or full commit SHA to read (default: the repository default branch) [aliases: --branch]
       --refresh-cache          Refill the disk cache for the branch before reading (cloud pack, else GitHub clone); ignored with --backend memory
       --lang <LANG>            Language the query is written for (required unless PATH is a single source file)
+      --go-target <OS[/ARCH]>  Select production Go files for OS[/ARCH], reporting unresolved build conditions
   -g, --glob <GLOB>            Glob pattern to filter files (e.g., "*.rs", "src/**")
       --show-skipped           List skipped files and reasons on stderr alongside the coverage warning
       --max-files <MAX_FILES>  Maximum files to parse (default: 500) [default: 500]

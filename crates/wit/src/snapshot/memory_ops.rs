@@ -67,26 +67,34 @@ pub async fn grep_memory_with_report<C: GitHubHttpClient + 'static>(
             && !ignore_matcher.is_ignored(&entry.path)
     });
     if opts.max_count != Some(0) {
-        scan_text(snap, entries, usize::MAX, 0, report, |path, text| {
-            let remaining = opts
-                .max_count
-                .map_or(usize::MAX, |max| max - total_match_count);
-            let file_match_list =
-                search_with_matcher(path, text.as_bytes(), &matcher, opts, remaining)?;
-            let match_count = file_match_list.iter().filter(|m| !m.is_context).count();
-            if match_count == 0 {
-                return Ok(true);
-            }
-            if opts.files_with_matches {
-                file_matches.push(path.to_owned());
-            } else if opts.count {
-                file_counts.push((path.to_owned(), match_count));
-            } else {
-                all_matches.extend(file_match_list);
-            }
-            total_match_count += match_count;
-            Ok(opts.max_count != Some(total_match_count))
-        })
+        scan_text(
+            snap,
+            entries,
+            usize::MAX,
+            snap.limits().max_blob_bytes,
+            opts.go_target,
+            report,
+            |path, _, text, _| {
+                let remaining = opts
+                    .max_count
+                    .map_or(usize::MAX, |max| max - total_match_count);
+                let file_match_list =
+                    search_with_matcher(path, text.as_bytes(), &matcher, opts, remaining)?;
+                let match_count = file_match_list.iter().filter(|m| !m.is_context).count();
+                if match_count == 0 {
+                    return Ok(true);
+                }
+                if opts.files_with_matches {
+                    file_matches.push(path.to_owned());
+                } else if opts.count {
+                    file_counts.push((path.to_owned(), match_count));
+                } else {
+                    all_matches.extend(file_match_list);
+                }
+                total_match_count += match_count;
+                Ok(opts.max_count != Some(total_match_count))
+            },
+        )
         .await?;
     }
     report.stopped = opts.max_count == Some(total_match_count);
@@ -157,7 +165,7 @@ pub async fn walk_memory_with_report<C: GitHubHttpClient + 'static>(
     accepts: impl Fn(&str) -> bool,
     limit: usize,
     report: &mut ScanReport,
-    visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
+    mut visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     let ignore = IgnoreMatcher::new(&opts.ignore)?;
     let matches = path_glob(opts.glob.as_deref())?;
@@ -167,25 +175,38 @@ pub async fn walk_memory_with_report<C: GitHubHttpClient + 'static>(
             && !ignore.is_ignored(&entry.path)
             && matches(&entry.path)
             && accepts(&entry.path)
+            && opts
+                .go_target
+                .is_none_or(|target| target.candidate(&entry.path))
     });
-    scan_text(snap, entries, limit, opts.max_bytes, report, visit).await
+    let mut max = snap.limits().max_blob_bytes;
+    if opts.max_bytes > 0 {
+        max = max.min(opts.max_bytes as u64);
+    }
+    scan_text(
+        snap,
+        entries,
+        limit,
+        max,
+        opts.go_target,
+        report,
+        |path, _, text, _| visit(path, text),
+    )
+    .await
 }
 
 /// Bound in-flight requests, preserve path order, and drop pending futures
-/// on early exit. Only non-text and oversized blobs are intentional skips.
-async fn scan_text<C: GitHubHttpClient + 'static>(
+/// on early exit. Apply target constraints before charging the parse limit.
+pub(crate) async fn scan_text<C: GitHubHttpClient + 'static>(
     snap: &MemorySnapshot<C>,
     entries: impl Iterator<Item = wit_snapshot::WalkEntry>,
     mut remaining: usize,
-    max_bytes: usize,
+    max: u64,
+    go_target: Option<crate::go_target::GoTarget>,
     report: &mut ScanReport,
-    mut visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
+    mut visit: impl FnMut(&str, &str, &str, &mut ScanReport) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     use wit_snapshot::SnapshotError;
-    let mut max = snap.limits().max_blob_bytes;
-    if max_bytes > 0 {
-        max = max.min(max_bytes as u64);
-    }
     let mut entries = entries.peekable();
     while entries.peek().is_some() {
         if remaining == 0 {
@@ -195,6 +216,11 @@ async fn scan_text<C: GitHubHttpClient + 'static>(
         let mut budget = snap.limits().memory_budget_bytes.min(2 * 1024 * 1024);
         while let Some(entry) = entries.peek() {
             if entry.size.is_some_and(|size| size > max) {
+                // Earlier reads may be binary or stop the scan. Report skips
+                // in traversal order and never beyond the last visited path.
+                if !batch.is_empty() {
+                    break;
+                }
                 report.skip(&entry.path, SkipReason::Oversized);
                 entries.next();
                 continue;
@@ -211,13 +237,13 @@ async fn scan_text<C: GitHubHttpClient + 'static>(
             .map(|entry| async move {
                 // Look up by indexed path. Looking up each size by SHA
                 // would rescan the full tree once per file.
-                let text = snap.read(&entry.path).await.map(|file| file.text);
+                let text = snap.read_limited(&entry.path, max).await;
                 (entry.path, text)
             })
             .buffered(4);
         while let Some((path, text)) = reads.next().await {
-            let text = match text {
-                Ok(text) => text,
+            let file = match text {
+                Ok(file) => file,
                 Err(SnapshotError::BinaryFile(_)) => {
                     report.skip(&path, SkipReason::Binary);
                     continue;
@@ -230,8 +256,11 @@ async fn scan_text<C: GitHubHttpClient + 'static>(
                     return Err(anyhow::Error::new(error).context(format!("could not read {path}")));
                 }
             };
+            if go_target.is_some_and(|target| !target.accepts(&path, &file.text, report)) {
+                continue;
+            }
             remaining -= 1;
-            if !visit(&path, &text)? {
+            if !visit(&path, &file.blob_sha, &file.text, report)? {
                 return Ok(false);
             }
         }
@@ -472,6 +501,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("fail.rs"));
+    }
+
+    #[tokio::test]
+    async fn no_false_skips_after_an_early_stop_or_downloads_of_other_targets() {
+        let (client, snap) = read_fixture(&["a_windows.go", "b_test.go", "c_linux.go", "large.go"]);
+        let mut opts = GrepOptions::new().max_count(1);
+        opts.go_target = Some("linux".parse().unwrap());
+        let mut report = ScanReport::new(true);
+        grep_memory_with_report(&snap, "hit", &opts, &mut report)
+            .await
+            .unwrap();
+        assert!(report.stopped);
+        assert_eq!(report.coverage(false, 1).skipped_files, 0);
+        assert_eq!(client.calls.lock().unwrap().as_slice(), &["c_linux"]);
     }
 
     #[tokio::test]

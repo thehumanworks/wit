@@ -192,10 +192,12 @@ pub fn agent_text(value: &Value) -> String {
             let skipped = coverage["skipped_files"].as_u64().unwrap_or(0);
             if skipped > 0 {
                 let noun = if skipped == 1 { "file" } else { "files" };
-                gaps.push(format!(
-                    "skipped {skipped} {noun} ({} oversized, {} binary or non-UTF-8)",
-                    coverage["oversized"], coverage["binary"]
-                ));
+                let details = crate::coverage::reasons(
+                    coverage["oversized"].as_u64().unwrap_or(0),
+                    coverage["binary"].as_u64().unwrap_or(0),
+                    coverage["unknown_build"].as_u64().unwrap_or(0),
+                );
+                gaps.push(format!("skipped {skipped} {noun} ({details})"));
                 if coverage["skipped_paths"].is_null() && coverage["paths_truncated"] != true {
                     gaps.push("use show_skipped=true for paths".into());
                 }
@@ -314,6 +316,7 @@ fn coalesce_snippets(items: Vec<Map<String, Value>>) -> Vec<Map<String, Value>> 
                     && previous.get("path") == item.get("path")
                     && previous.get("function") == item.get("function")
                     && previous.get("query") == item.get("query")
+                    && previous.get("ranking_reasons") == item.get("ranking_reasons")
                     && line_range(previous).is_some_and(|(first, end)| {
                         first <= start && start <= end.saturating_add(1)
                     })

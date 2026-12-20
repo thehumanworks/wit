@@ -3,7 +3,7 @@ Install the wit skill as a directory at the given path
 Usage: wit skill install [OPTIONS] --path <DIR>
 
 Options:
-      --hostname <HOSTNAME>  GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
+      --hostname <HOSTNAME>  GitHub host (overrides GH_HOST and GITHUB_HOST)
       --path <DIR>           Directory in which to create the wit-skill folder
-      --ignore <PATH|GLOB>   Exclude files, directories, or glob patterns (repeatable)
+      --ignore <PATH|GLOB>   Exclude paths or globs (repeatable)
   -h, --help                 Print help

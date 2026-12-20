@@ -5,6 +5,8 @@
 This is a Cargo workspace with several crates:
 
 ### `crates/wit/` — main CLI
+- `src/quick_help.rs` owns `-h` examples. `src/session.rs` parses stdin commands and binds existing read handlers to one in-memory snapshot.
+- `src/evidence.rs`, `traceback.rs` and `go_target.rs` implement shared CLI and MCP selection. Keep disk and memory parity tests in sync with `tests/fixtures/investigation.rs`.
 - `src/cli.rs`: Primary CLI binary entrypoint (`wit`). Contains all subcommand definitions (clap derive) and display/output logic. The top-level help and shared `--backend` / `--refresh-cache` docs are the `ROOT_AFTER_HELP` / `BACKEND_HELP` / `REFRESH_CACHE_HELP` constants; `tests/cli_help.rs` snapshots every command's help under `tests/snapshots/help/`.
 - `src/lib.rs`: Library crate root; exposes `gitops`, `sed`, `search`, `search_run`, and `snapshot`.
 - `src/search.rs`: GitHub repository search (`GitHubSearchClient`, octocrab), raw query assembly, and limit-aware pagination for `wit search`.
@@ -79,21 +81,22 @@ This is a Cargo workspace with several crates:
 
 | Subcommand | Alias | Description | Key Flags |
 |------------|-------|-------------|-----------|
+| `session` | | Reuse a pinned in-memory snapshot across stdin commands | `--ref`, `--scope` |
 | `search`   | `s`   | Repo discovery via the GitHub REST repository search API | `-p`, `-q`, `-l`, `-n` |
 | `branches` |       | List remote branches with default-branch comparison metadata | `-r` / `--repo`, `--backend` |
 | `cache`    | `c`   | Refill the disk cache (cloud pack, else GitHub clone) or pin a memory snapshot | `-r` / `--repo`, `--ref` (alias `--branch`), `--backend` |
 | `tree`     | `t`   | Show file tree of a repo (or subtree) | `-r` / `--repo`, `-l` (line counts + token estimates) |
 | `ls`       |       | List directory contents (non-recursive, one level) | `-r` / `--repo`, `-l` (line counts + token estimates) |
-| `cat`      |       | Print a file or an ordered batch of one-based line ranges at one commit. `WIT_CAT_MAX_LINES` defaults to 500 across the batch. | `-r`, `--ranges`, `--lines`, `--full`, `-n`, `-b`, `-s`, `-E`, `-T`, `-A` |
-| `rg`       | `grep` | Ripgrep-style search within a cached repo | `-r` / `--repo`, `-l`, `-g`, `-C`, `-W`, `--show-skipped`, `--files`, `--heading`, `--long` (sizes with `-l`) |
+| `cat`      |       | Print a file or an ordered batch of one-based line ranges at one commit. `WIT_CAT_MAX_LINES` defaults to 500 across the batch. | `-r`, `--ranges`, `--traceback`, `--lines`, `--full`, `-n`, `-b`, `-s`, `-E`, `-T`, `-A` |
+| `rg`       | `grep` | Ripgrep-style search within a cached repo | `-r` / `--repo`, `-l`, `-g`, `-C`, `-W`, `--pair-tests`, `--go-target`, `--show-skipped`, `--files`, `--heading`, `--long` (sizes with `-l`) |
 | `sed`      |       | POSIX-style sed on a file from a cached repo | `-r` / `--repo`, `-n`, `-e`, `-f` |
 | `head`     |       | First N lines of a file (default: 10) | `-r` / `--repo`, `-n`, `-N` |
 | `tail`     |       | Last N lines / from line N onward | `-r` / `--repo`, `-n`, `-p`, `-N` |
-| `ast`      |       | tree-sitter structural search: `symbols` (definitions with exact ranges) or `query` (raw tree-sitter query) | `-k/--kind`, `--name`, `--source`, `--export`, `--show-skipped`, `-g`, `--lang`, `--json` |
+| `ast`      |       | tree-sitter structural search: `symbols` (definitions with exact ranges) or `query` (raw tree-sitter query) | `-k/--kind`, `--name`, `--source`, `--export`, `--go-target`, `--show-skipped`, `-g`, `--lang`, `--json` |
 | `skill`    |       | Print or install the bundled agent skill | `load`, `install --path` |
 | `mcp`      |       | Start the MCP server (direct by default; Code Mode experimental) | `--transport stdio`, `--mode` |
 
-Top-level: `wit --version` / `-V` prints the `crates/wit` crate version. Repo-reading commands and `cache` take `--ref REF` (branch, tag, or full commit SHA; default branch when absent; `--branch` is an alias): branches use the stale-while-revalidate branch cache, tags and commits an immutable per-commit cache (`gitops::ops::cache_github_ref`), and every disk read prints `snapshot: backend=disk ... commit=SHA cache=branch|pinned` on stderr (`tests/ref_cli_integration.rs`). Repo commands take `--backend disk|memory` (default disk, or `WIT_SNAPSHOT_BACKEND`); disk reads try the local cache, then the shared cloud pack cache (`WIT_CACHE_URL`, on in release builds, off in debug builds), then a GitHub clone. `wit cache --help` states this (the root `wit --help` is a short agent quickstart), `formal/Wit/CacheSource.lean` proves the claims against the code, and `crates/wit/tests/cli_help.rs` checks this table, the README command table, and per-command help snapshots against the binary.
+Top-level: `wit --version` / `-V` prints the `crates/wit` crate version. Repo-reading commands and `cache` take `--ref REF` (branch, tag, or full commit SHA; default branch when absent; `--branch` is an alias): branches use the stale-while-revalidate branch cache, tags and commits an immutable per-commit cache (`gitops::ops::cache_github_ref`), and every disk read prints `snapshot: backend=disk ... commit=SHA cache=branch|pinned` on stderr (`tests/ref_cli_integration.rs`). `session` always uses memory. Other repo commands take `--backend disk|memory` (default disk, or `WIT_SNAPSHOT_BACKEND`); disk reads try the local cache, then the shared cloud pack cache (`WIT_CACHE_URL`, on in release builds, off in debug builds), then a GitHub clone. `wit cache --help` states this (the root `wit --help` is a short agent quickstart), `formal/Wit/CacheSource.lean` proves the claims against the code, and `crates/wit/tests/cli_help.rs` checks this table, the README command table, and per-command help snapshots against the binary.
 
 ## Build, Test, and Development Commands
 

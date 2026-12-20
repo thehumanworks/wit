@@ -1,4 +1,4 @@
-Extract or transform file content using sed scripts (POSIX-style, Rust regex)
+Transform text with sed
 
 Usage: wit sed [OPTIONS] [<SCRIPT>] [REPO] <PATH>
 
@@ -6,9 +6,9 @@ Arguments:
   [ARGS]...  Positionals: with -r, `<SCRIPT> <PATH>` or `<PATH>` (-e/-f); without -r, `<SCRIPT> <REPO> <PATH>` or `<REPO> <PATH>` (-e/-f)
 
 Options:
-      --hostname <HOSTNAME>       GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
+      --hostname <HOSTNAME>       GitHub host (overrides GH_HOST and GITHUB_HOST)
   -n, --quiet                     Suppress automatic printing of pattern space
-      --ignore <PATH|GLOB>        Exclude files, directories, or glob patterns (repeatable)
+      --ignore <PATH|GLOB>        Exclude paths or globs (repeatable)
       --refresh-cache             Refill the disk cache for the branch before reading (cloud pack, else GitHub clone); ignored with --backend memory
   -e, --expression <EXPRESSIONS>  Add script to the commands to be executed
   -f, --file <FILE>               Add script file to the commands to be executed

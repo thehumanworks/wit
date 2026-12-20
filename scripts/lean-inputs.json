@@ -5,6 +5,8 @@
   "services/wit-cache/",
   ".github/workflows/cache-worker-deploy.yml",
   "crates/wit/src/cli.rs",
+  "crates/wit/src/session.rs",
+  "crates/wit/src/cat.rs",
   "crates/wit/src/gitops/",
   "crates/wit/src/snapshot/",
   "crates/wit-snapshot/src/memory.rs",

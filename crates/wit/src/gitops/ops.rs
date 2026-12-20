@@ -2,6 +2,7 @@ use super::cloud;
 use crate::{
     ast::Functions,
     coverage::{ScanReport, SkipReason},
+    go_target::GoTarget,
     operation_context::{OperationContext, command_output},
 };
 use anyhow::Context;
@@ -1329,6 +1330,8 @@ fn normalize_repo_path(value: &str) -> String {
 /// Options for grep search (mirrors ripgrep CLI options)
 #[derive(Debug, Clone, Default)]
 pub struct GrepOptions {
+    /// Select production Go sources for this target.
+    pub go_target: Option<GoTarget>,
     /// Case insensitive search (-i)
     pub ignore_case: bool,
     /// Smart case: case-insensitive if pattern is all lowercase (-S)
@@ -1378,6 +1381,7 @@ impl GrepOptions {
                     .iter()
                     .any(|prefix| path_under_prefix(path, prefix)))
                 && glob(path)
+                && self.go_target.is_none_or(|target| target.candidate(path))
         })
     }
 
@@ -2869,6 +2873,15 @@ pub fn grep_repo_with_report(
             report.skip(&path, SkipReason::Binary);
             continue;
         }
+        if let Some(target) = opts.go_target {
+            let Ok(text) = std::str::from_utf8(&blob.data) else {
+                report.skip(&path, SkipReason::Binary);
+                continue;
+            };
+            if !target.accepts(&path, text, report) {
+                continue;
+            }
+        }
         let file_match_list = search_with_matcher(&path, &blob.data, &matcher, opts, remaining)?;
         let match_count = file_match_list.iter().filter(|m| !m.is_context).count();
 
@@ -2900,6 +2913,8 @@ pub fn grep_repo_with_report(
 /// Filters for [`walk_text_blobs`].
 #[derive(Debug, Clone, Default)]
 pub struct BlobWalkOptions {
+    /// Select production Go sources for this target.
+    pub go_target: Option<GoTarget>,
     /// Repository-relative file or directory to restrict the walk to.
     pub path_prefix: Option<String>,
     /// ripgrep-style glob (`*.rs`, `src/**`) applied to the full path.
@@ -2970,6 +2985,9 @@ pub fn walk_text_blobs_with_report(
     let entries = sorted_blob_paths(repo)?;
     for (path, oid) in entries {
         if !accepts(&path)
+            || opts
+                .go_target
+                .is_some_and(|target| !target.candidate(&path))
             || !path_under_prefix(&path, opts.path_prefix.as_deref().unwrap_or(""))
             || ignore_matcher.is_ignored(&path)
             || !matches(&path)
@@ -2990,6 +3008,12 @@ pub fn walk_text_blobs_with_report(
             report.skip(&path, SkipReason::Binary);
             continue;
         };
+        if opts
+            .go_target
+            .is_some_and(|target| !target.accepts(&path, text, report))
+        {
+            continue;
+        }
         if !visit(&path, text)? {
             break;
         }

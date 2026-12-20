@@ -1,0 +1,18 @@
+Reuse a pinned snapshot in RAM
+
+Usage: wit session [OPTIONS] <REPO>
+
+Arguments:
+  <REPO>  Public repository in owner/repo format
+
+Options:
+      --hostname <HOSTNAME>  GitHub host (overrides GH_HOST and GITHUB_HOST)
+      --ref <REFERENCE>      Branch, tag or full commit to resolve once [aliases: --branch]
+      --ignore <PATH|GLOB>   Exclude paths or globs (repeatable)
+      --scope <DIR>          Restrict the index to a directory. Paths stay repository-relative
+  -h, --help                 Print help
+
+One command per line, with shell-style quoting. Omit the repository inside the session. Use rg, cat, head, tail, tree, ls, ast or read-only sed. No shell expansion or local scripts. EOF releases the index and cached files. A failed command stops the session.
+
+Example:
+  printf '%s\n' 'rg Flask src/flask/app.py' 'head src/flask/app.py' | wit session pallets/flask

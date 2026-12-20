@@ -1,5 +1,8 @@
 //! `wit ast symbols|query` against a seeded disk cache (no network).
 
+#[path = "fixtures/investigation.rs"]
+mod investigation;
+
 use serde_json::json;
 use std::{
     path::{Path, PathBuf},
@@ -39,6 +42,10 @@ struct Fixture {
 
 /// Seed `WIT_CACHE_DIR` with owner/repo@main so `wit` never touches GitHub.
 fn seed() -> anyhow::Result<Fixture> {
+    seed_with(&[])
+}
+
+fn seed_with(files: &[(&str, &str)]) -> anyhow::Result<Fixture> {
     let temp = tempfile::tempdir()?;
     let worktree = temp.path().join("worktree");
     let remote = temp.path().join("remote.git");
@@ -62,6 +69,11 @@ fn seed() -> anyhow::Result<Fixture> {
     )?;
     std::fs::write(worktree.join("README.md"), "# fixture\n")?;
     std::fs::write(worktree.join("logo.png"), [0x89u8, 0x50, 0x00, 0x47])?;
+    for (file, text) in files {
+        let path = worktree.join(file);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, text)?;
+    }
     run_git(&["add", "."], Some(&worktree))?;
     run_git(
         &[
@@ -127,14 +139,17 @@ fn seed() -> anyhow::Result<Fixture> {
 }
 
 fn wit(fixture: &Fixture, args: &[&str]) -> anyhow::Result<Output> {
-    Ok(Command::new(wit_bin())
-        .env("WIT_CACHE_DIR", &fixture.cache_dir)
+    Ok(wit_command(fixture).args(args).output()?)
+}
+
+fn wit_command(fixture: &Fixture) -> Command {
+    let mut cmd = Command::new(wit_bin());
+    cmd.env("WIT_CACHE_DIR", &fixture.cache_dir)
         .env("GIT_CONFIG_GLOBAL", &fixture.git_config)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("WIT_SNAPSHOT_BACKEND")
-        .args(args)
-        .output()?)
+        .env_remove("WIT_SNAPSHOT_BACKEND");
+    cmd
 }
 
 fn stdout(output: &Output) -> String {
@@ -356,6 +371,147 @@ fn list_paths_filters_without_examining_blob_contents() -> anyhow::Result<()> {
         let output = wit(&fixture, &args)?;
         assert!(!output.status.success());
         assert!(!String::from_utf8_lossy(&output.stderr).contains("snapshot:"));
+    }
+    Ok(())
+}
+
+#[test]
+fn evidence_and_build_filters_on_a_real_disk_snapshot() -> anyhow::Result<()> {
+    use std::{io::Write, process::Stdio};
+    let fixture = seed_with(investigation::FILES)?;
+    let pair = stdout(&wit(
+        &fixture,
+        &["rg", "--pair-tests", "TRAP", "owner/repo"],
+    )?);
+    assert!(
+        pair.contains("pkg/rule.py:1-1  [assignment]\nTRAP = False"),
+        "{pair}"
+    );
+    assert!(
+        pair.contains("[guard]")
+            && pair.contains("[test]")
+            && pair.contains("pytest.raises(Missing)")
+    );
+    let ignored = stdout(&wit(
+        &fixture,
+        &[
+            "rg",
+            "--pair-tests",
+            "TRAP",
+            "--ignore",
+            "tests",
+            "owner/repo",
+        ],
+    )?);
+    assert!(ignored.contains("no matching test") && !ignored.contains("override"));
+    for args in [
+        vec![
+            "rg",
+            "--go-target",
+            "linux",
+            "--show-skipped",
+            "OpenFile",
+            "owner/repo",
+        ],
+        vec![
+            "ast",
+            "symbols",
+            "--go-target",
+            "linux/amd64",
+            "--show-skipped",
+            "--max-files",
+            "1",
+            "owner/repo",
+            "platform",
+        ],
+        vec![
+            "ast",
+            "query",
+            "--go-target",
+            "linux",
+            "--show-skipped",
+            "(function_declaration name: (identifier) @name)",
+            "owner/repo",
+            "platform",
+        ],
+    ] {
+        let output = wit(&fixture, &args)?;
+        let text = stdout(&output);
+        assert!(
+            text.contains("open_unix.go")
+                && !text.contains("windows")
+                && !text.contains("open_test.go"),
+            "{text}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("unresolved Go build conditions): platform/feature.go")
+        );
+    }
+    let win = stdout(&wit(
+        &fixture,
+        &[
+            "rg",
+            "-l",
+            "--go-target",
+            "windows/amd64",
+            "OpenFile",
+            "owner/repo",
+        ],
+    )?);
+    assert_eq!(win, "platform/open_windows.go\n");
+
+    let trace = |input: &str| -> anyhow::Result<Output> {
+        let mut process = wit_command(&fixture)
+            .args([
+                "cat",
+                "--traceback",
+                "-n",
+                "--ref",
+                "main",
+                "-r",
+                "owner/repo",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        process.stdin.take().unwrap().write_all(input.as_bytes())?;
+        Ok(process.wait_with_output()?)
+    };
+    let crash = stdout(&trace(investigation::TRACE)?);
+    assert!(crash.contains("last repo frame, line 5") && crash.contains("caller, line 9"));
+    assert!(
+        crash.contains("     5          raise Missing()") && !crash.contains("/home/"),
+        "{crash}"
+    );
+    let wrong = trace(&investigation::TRACE.replace("raise Missing()", "return 123"))?;
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("uncertain"));
+    Ok(())
+}
+
+#[test]
+fn contradictory_navigation_options_fail_before_opening_a_repo() -> anyhow::Result<()> {
+    for args in [
+        vec!["rg", "--pair-tests", "foo.*", "owner/repo"],
+        vec!["rg", "--pair-tests", "-l", "OPT", "owner/repo"],
+        vec!["rg", "--go-target", "linux", "--files", "owner/repo"],
+        vec![
+            "ast",
+            "symbols",
+            "--lang",
+            "rust",
+            "--go-target",
+            "linux",
+            "owner/repo",
+        ],
+        vec!["cat", "--traceback", "--ranges", "owner/repo", "a:1"],
+        vec!["cat", "--traceback", "owner/repo", "a.py"],
+    ] {
+        let out = Command::new(wit_bin()).args(&args).output()?;
+        assert!(!out.status.success() && out.stdout.is_empty(), "{args:?}");
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("snapshot:"));
     }
     Ok(())
 }

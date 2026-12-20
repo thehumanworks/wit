@@ -280,3 +280,103 @@ fn function_excerpts_retain_the_hit_even_at_line_number_boundaries() {
         }
     }
 }
+
+#[test]
+fn navigation_preserves_identity_priority_and_boundaries() {
+    use wit_contracts::navigation::{self, Role};
+
+    let pin = "abcdef0123456789abcdef0123456789abcdef01";
+    for repo in ["owner/repo", "owner/other"] {
+        for requested in [
+            pin,
+            &pin.to_uppercase(),
+            &pin[..39],
+            "main",
+            &"1".repeat(40),
+        ] {
+            let valid = repo == "owner/repo" && requested.eq_ignore_ascii_case(pin);
+            assert_eq!(
+                navigation::session_read(repo, "owner/repo", requested.as_bytes(), pin.as_bytes()),
+                valid
+            );
+        }
+    }
+    assert!(!navigation::session_read("a/b", "a/b", b"main", b"main"));
+    let examples = [
+        ("", "root"),
+        ("rg", "first"),
+        ("rg", "second"),
+        ("ast query", "query"),
+    ];
+    for path in ["", "rg", "Rg", "ast", "ast query", "cat"] {
+        for end in 0..=examples.len() {
+            let entries = &examples[..end];
+            assert_eq!(
+                navigation::example(path, entries),
+                entries.iter().position(|(name, _)| *name == path)
+            );
+        }
+    }
+    for total in COUNTS {
+        for line in COUNTS {
+            for radius in COUNTS {
+                for matches in 0..=2 {
+                    for agrees in [false, true] {
+                        let want =
+                            (matches == 1 && agrees && (1..=total).contains(&line)).then(|| {
+                                (
+                                    (line - 1).saturating_sub(radius),
+                                    total.min(line.saturating_add(radius)),
+                                )
+                            });
+                        assert_eq!(
+                            navigation::frame(matches, agrees, line, total, radius),
+                            want
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for bits in 0..16 {
+        let [test, setting, guard, check] = [1, 2, 4, 8].map(|mask| bits & mask != 0);
+        let (role, strength) = navigation::evidence(test, setting, guard, check);
+        let actual = match role {
+            Role::Test => "test",
+            Role::Setting => "setting",
+            Role::Use => "use",
+        };
+        let expected = if test {
+            ("test", check)
+        } else if setting {
+            ("setting", false)
+        } else {
+            ("use", guard)
+        };
+        assert_eq!((actual, strength), (expected.0, u8::from(expected.1)));
+    }
+}
+
+#[test]
+fn build_conditions_match_every_possible_completion_of_unset_tags() {
+    let values = [None, Some(true), Some(false)];
+    for left in values {
+        for right in values {
+            for and in [true, false] {
+                let mut outcomes = std::collections::BTreeSet::new();
+                for a in [false, true] {
+                    for b in [false, true] {
+                        if left.is_none_or(|x| x == a) && right.is_none_or(|x| x == b) {
+                            outcomes.insert(if and { a && b } else { a || b });
+                        }
+                    }
+                }
+                let expected = (outcomes.len() == 1).then(|| *outcomes.first().unwrap());
+                assert_eq!(
+                    wit_contracts::navigation::combine(left, right, and),
+                    expected
+                );
+            }
+        }
+    }
+}

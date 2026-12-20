@@ -1,36 +1,29 @@
-Read GitHub repositories. For public repos without cloning, set WIT_SNAPSHOT_BACKEND=memory. Default: shallow bare disk cache.
+Read GitHub via disk cache (default) or WIT_SNAPSHOT_BACKEND=memory (public, no clone).
 
 Usage: wit [OPTIONS] <COMMAND>
 
 Commands:
-  search    Find GitHub repositories via the GitHub REST search API [aliases: s]
+  session   Reuse a pinned snapshot in RAM
+  search    Find repositories [aliases: s]
   branches  List remote branches with default-branch comparison metadata
-  cache     Refill the disk cache (cloud pack, else GitHub clone) or pin a memory snapshot [aliases: c]
-  tree      Show the file tree of a repository (or subtree). Use -l for line counts [aliases: t]
-  ls        List directory contents (non-recursive). Use -l for file sizes
-  cat       Read a file or several line ranges from one commit
-  rg        Search file contents (ripgrep-style). Use -l to find files, -g to filter by type [aliases: grep]
-  sed       Extract or transform file content using sed scripts (POSIX-style, Rust regex)
-  head      Print the first N lines of a file (default: 10)
-  tail      Print the last N lines of a file, or from line N onward
-  ast       AST-backed search: list definitions or run tree-sitter queries
-  skill     Manage the wit agent skill
+  cache     Refresh or pin a snapshot [aliases: c]
+  tree      List paths recursively [aliases: t]
+  ls        List a directory
+  cat       Read files or line ranges
+  rg        Search file contents [aliases: grep]
+  sed       Transform text with sed
+  head      Read the first lines
+  tail      Read the last lines
+  ast       Find definitions or query syntax
+  skill     Manage the agent skill
   mcp       Start wit MCP (direct by default; Code Mode experimental)
   help      Print this message or the help of the given subcommand(s)
 
 Options:
-      --hostname <HOSTNAME>  GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
-      --ignore <PATH|GLOB>   Exclude files, directories, or glob patterns (repeatable)
+      --hostname <HOSTNAME>  GitHub host (overrides GH_HOST and GITHUB_HOST)
+      --ignore <PATH|GLOB>   Exclude paths or globs (repeatable)
   -h, --help                 Print help
   -V, --version              Print version
 
-Examples:
-  wit ast symbols --source --name '^(foo|bar)$' owner/repo src   definitions with exact ranges
-  wit rg --files -g '*.py' owner/repo src                         list paths only
-  wit rg -n -C 2 --heading PATTERN owner/repo src tests           search with compact context
-  wit cat --ranges owner/repo src/a.py:8-15 tests/b.py:32-40      read excerpts together
-  wit cat -n --lines 80-140 owner/repo/src/main.rs                cite numbered lines
-
-Paths can be files or directories. Supply known files together for faster searches.
-Use --ref BRANCH|TAG|SHA. Pin the commit printed on stderr with --ref SHA to repeat a read.
-See wit cache --help for backend details.
+wit rg --backend memory -n 'def get' psf/requests src/requests
+Use wit COMMAND -h for one example or --help for all options. Pin reads with --ref SHA.

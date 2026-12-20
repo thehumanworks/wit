@@ -19,8 +19,75 @@ pub(super) struct SearchWindow<'a> {
 impl SearchPathFilters {
     fn accepts(&self, path: &str) -> bool {
         path_has_prefix(path, &self.prefix)
+            && self.go_target.is_none_or(|target| target.candidate(path))
             && self.includes.as_ref().is_none_or(|set| set.is_match(path))
             && self.excludes.as_ref().is_none_or(|set| !set.is_match(path))
+    }
+
+    pub(super) async fn scan(
+        &self,
+        context: &OperationContext,
+        snapshot: &SnapshotHandle,
+        report: &mut ScanReport,
+        max_files: usize,
+        accepts: impl Fn(&str) -> bool,
+        mut visit: impl FnMut(&str, &str, &str, &mut ScanReport) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        const MAX_BYTES: u64 = ast::MAX_AST_SOURCE_BYTES as u64;
+        if let Some(memory) = snapshot.memory() {
+            let entries = memory.walk_entries().into_iter().filter(|entry| {
+                entry.kind == EntryKind::File && self.accepts(&entry.path) && accepts(&entry.path)
+            });
+            // Share CLI batching and prefetch, including the in-flight limit
+            // and indexed path lookup. Cancellation drops the whole batch.
+            let stopped = context
+                .wait(crate::snapshot::scan_text(
+                    memory,
+                    entries,
+                    max_files,
+                    MAX_BYTES,
+                    self.go_target,
+                    report,
+                    |path, oid, text, report| {
+                        context.check().map_err(anyhow::Error::msg)?;
+                        visit(path, oid, text, report).map_err(anyhow::Error::msg)
+                    },
+                ))
+                .await?
+                .map_err(|e| format!("{e:#}"))?;
+            report.stopped |= stopped;
+        } else {
+            let mut scanned = 0;
+            let mut blobs = BlobBatch::open(snapshot)?;
+            walk_tree(context, snapshot, |entry| {
+                if entry.kind != "blob" || !self.accepts(&entry.path) || !accepts(&entry.path) {
+                    return Ok(true);
+                }
+                if entry.size.is_some_and(|size| size > MAX_BYTES) {
+                    report.skip(&entry.path, SkipReason::Oversized);
+                    return Ok(true);
+                }
+                if !wit_contracts::ast::fits(scanned, 1, 0, max_files) {
+                    report.stopped = true;
+                    return Ok(false);
+                }
+                let Some(text) =
+                    blobs.text(context, &entry.oid, MAX_BYTES as usize, &entry.path, report)?
+                else {
+                    return Ok(true);
+                };
+                if self
+                    .go_target
+                    .is_some_and(|target| !target.accepts(&entry.path, &text, report))
+                {
+                    return Ok(true);
+                }
+                scanned += 1;
+                visit(&entry.path, &entry.oid, &text, report)
+            })?;
+        }
+
+        Ok(())
     }
 }
 
@@ -44,59 +111,18 @@ impl SearchWindow<'_> {
         if self.page_bytes.is_some() {
             report.first_hits = vec![None; self.queries.len()];
         }
-        const MAX_BYTES: u64 = 4 * 1024 * 1024;
-        if let Some(memory) = snapshot.memory() {
-            for entry in memory.walk_entries() {
-                context.check()?;
-                if entry.kind != EntryKind::File || !self.filters.accepts(&entry.path) {
-                    continue;
-                }
-                if entry.size.is_some_and(|size| size > MAX_BYTES) {
-                    report.skip(&entry.path, SkipReason::Oversized);
-                    continue;
-                }
-                if let Some(text) =
-                    scannable_blob(context, memory, &entry.sha, MAX_BYTES, &entry.path, report)
-                        .await?
-                    && !self.collect(
-                        context,
-                        snapshot,
-                        &entry.path,
-                        &entry.sha,
-                        &text,
-                        report,
-                        &mut hits,
-                    )?
-                {
-                    break;
-                }
-            }
-        } else {
-            let mut blobs = BlobBatch::open(snapshot)?;
-            walk_tree(context, snapshot, |entry| {
-                if entry.kind != "blob" || !self.filters.accepts(&entry.path) {
-                    return Ok(true);
-                }
-                if entry.size.is_some_and(|size| size > MAX_BYTES) {
-                    report.skip(&entry.path, SkipReason::Oversized);
-                    return Ok(true);
-                }
-                let Some(text) =
-                    blobs.text(context, &entry.oid, MAX_BYTES as usize, &entry.path, report)?
-                else {
-                    return Ok(true);
-                };
-                self.collect(
-                    context,
-                    snapshot,
-                    &entry.path,
-                    &entry.oid,
-                    &text,
-                    report,
-                    &mut hits,
-                )
-            })?;
-        }
+        self.filters
+            .scan(
+                context,
+                snapshot,
+                report,
+                usize::MAX,
+                |_| true,
+                |path, oid, text, report| {
+                    self.collect(context, snapshot, path, oid, text, report, &mut hits)
+                },
+            )
+            .await?;
 
         let first = hits.first.len();
         let repeats = hits
@@ -290,6 +316,134 @@ mod tests {
         )
         .unwrap();
         (ops, id)
+    }
+
+    mod investigation {
+        include!("../../tests/fixtures/investigation.rs");
+    }
+
+    #[tokio::test]
+    async fn navigation_evidence_keeps_distinct_roles_and_pins_across_pages() {
+        let (ops, id) = fixture(investigation::FILES);
+        let ctx = OperationContext::default();
+        let mut args = ContextArgs {
+            snapshot_id: id.clone(),
+            pair_tests: true,
+            queries: vec!["TRAP".into()],
+            max_results: Some(1),
+            max_bytes: Some(1600),
+            ..Default::default()
+        };
+        for (i, (role, path)) in [
+            ("assignment", "pkg/rule.py"),
+            ("guard", "pkg/rule.py"),
+            ("test", "tests/test_rule.py"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let page = ops.context(&ctx, args.clone()).await.unwrap();
+            assert_eq!(page.items.len(), 1);
+            let item = &page.items[0];
+            assert_eq!(item.ranking_reasons, [*role]);
+            assert_eq!(item.path, *path);
+            assert_eq!(item.snapshot_id, id);
+            assert_eq!(item.blob_sha, if i == 2 { "blob-1" } else { "blob-0" });
+            assert!(serde_json::to_vec(&page).unwrap().len() <= 1600);
+            args.cursor = page.next_cursor;
+            assert_eq!(args.cursor.is_some(), i < 2);
+            if i == 0 {
+                let ordinary = ContextArgs {
+                    pair_tests: false,
+                    ..args.clone()
+                };
+                assert!(
+                    ops.context(&ctx, ordinary)
+                        .await
+                        .unwrap_err()
+                        .contains("cursor")
+                );
+            }
+        }
+        let args = ContextArgs {
+            snapshot_id: id,
+            traceback: Some(investigation::TRACE.into()),
+            include_rendered_text: true,
+            ..Default::default()
+        };
+        let page = ops.context(&ctx, args.clone()).await.unwrap();
+        assert_eq!(page.items.len(), 2);
+        let value = json!(page);
+        let text = crate::mcp_text::agent_text(&value);
+        for role in ["last repo frame, line 5", "caller, line 9"] {
+            assert!(text.contains(role), "{text}");
+            assert!(value["rendered_text"].as_str().unwrap().contains(role));
+        }
+        assert!(!value.to_string().contains("/home/"));
+        assert!(
+            ops.context(
+                &ctx,
+                ContextArgs {
+                    queries: vec!["x".into()],
+                    ..args.clone()
+                }
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            ops.context(
+                &ctx,
+                ContextArgs {
+                    snapshot_id: "o/r".into(),
+                    ..args
+                }
+            )
+            .await
+            .unwrap_err()
+            .contains("release tag")
+        );
+    }
+
+    #[tokio::test]
+    async fn platform_filters_before_charging_the_parse_limit_and_tracks_uncertainty() {
+        let (ops, id) = fixture(investigation::FILES);
+        let ctx = OperationContext::default();
+        let args = AstArgs {
+            snapshot_id: id.clone(),
+            go_target: Some("linux/amd64".to_owned()),
+            show_skipped: true,
+            max_files: Some(1),
+            ..Default::default()
+        };
+        let page = ops.ast(&ctx, args).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].path, "platform/open_unix.go");
+        let coverage = page.coverage.unwrap();
+        assert_eq!(coverage.unknown_build, 1);
+        assert_eq!(coverage.skipped_paths[0].path, "platform/feature.go");
+        assert!(!coverage.complete);
+        let mut search = SearchCodeArgs {
+            snapshot_id: id,
+            queries: vec!["OpenFile".into(), "missing".into()],
+            go_target: Some("windows".into()),
+            show_skipped: true,
+            ..Default::default()
+        };
+        let page = ops.search_code(&ctx, search.clone()).await.unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].path, "platform/open_windows.go");
+        assert!(page.coverage.unwrap().complete);
+        search.go_target = Some("linux".to_owned());
+        let page = ops.search_code(&ctx, search).await.unwrap();
+        let value = json!(page);
+        assert_eq!(
+            value["coverage"]["query_status"],
+            json!(["matched", "unknown"])
+        );
+        assert!(crate::mcp_text::agent_text(&value).contains("unresolved Go build"));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].path, "platform/open_unix.go");
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ Usage: wit mcp [OPTIONS]
 
 Options:
       --hostname <HOSTNAME>
-          GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
+          GitHub host (overrides GH_HOST and GITHUB_HOST)
 
       --transport <TRANSPORT>
           MCP transport to use
@@ -13,7 +13,7 @@ Options:
           [possible values: stdio]
 
       --ignore <PATH|GLOB>
-          Exclude files, directories, or glob patterns (repeatable)
+          Exclude paths or globs (repeatable)
 
       --mode <MODE>
           MCP tool surface to expose

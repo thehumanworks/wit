@@ -60,6 +60,11 @@ function verify(dir, negative) {
 }
 
 const wrong = {
+  "navigation::session_read": "true",
+  "navigation::example": "Some(0)",
+  "navigation::frame": "Some((0, total))",
+  "navigation::evidence": "(Role::Setting, 0)",
+  "navigation::combine": "Some(false)",
   "ast::function_window": "Some((first, last))",
   "ast::follow_export": "true",
   "ast::encloses": "true",

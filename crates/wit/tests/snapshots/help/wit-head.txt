@@ -1,4 +1,4 @@
-Print the first N lines of a file (default: 10)
+Read the first lines
 
 Usage: wit head [OPTIONS] [REPO] <PATH>
 
@@ -6,9 +6,9 @@ Arguments:
   [REPO|PATH]...  Repository and path: `owner/repo PATH`, or just `PATH` when using -r/--repo
 
 Options:
-      --hostname <HOSTNAME>    GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
+      --hostname <HOSTNAME>    GitHub host (overrides GH_HOST and GITHUB_HOST)
   -r, --repo <REPO>            Repository in "owner/repo" format
-      --ignore <PATH|GLOB>     Exclude files, directories, or glob patterns (repeatable)
+      --ignore <PATH|GLOB>     Exclude paths or globs (repeatable)
       --ref <REF>              Branch, tag, or full commit SHA to read (default: the repository default branch) [aliases: --branch]
       --refresh-cache          Refill the disk cache for the branch before reading (cloud pack, else GitHub clone); ignored with --backend memory
   -n, --lines <LINES>          Number of lines to show (default: 10) [default: 10]

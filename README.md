@@ -146,6 +146,10 @@ rules, non-Nix setup and required GitHub check.
 
 ## Quick Start
 
+Use `wit -h` or `wit COMMAND -h` for one runnable example. Use `--help`
+for the command list or a command's full options. For several reads of
+one public repository, [start a session](#session) to reuse downloaded files.
+
 For a headless investigation of a public repository, set the backend once.
 If you know the definition names, ask for their source directly.
 
@@ -246,6 +250,15 @@ order. The default page holds up to 20 hits with two context lines.
   Flask snapshot ID to `wit_ast` for the public binding and its definition.
   Each item carries its own file and line range. Check `unresolved` before
   citing an implementation.
+
+- Give `wit_context` one exact identifier in `queries` and set
+  `pair_tests: true` to see an assignment, a use and a test together.
+  Alternatively, send a Python stack in `traceback` with the release in
+  `snapshot_id`, e.g. `pallets/click@8.1.7`. Omit `queries` for this mode.
+  Inspect `ranking_reasons` for the role and any uncertainty in each excerpt.
+- Pass `go_target: "linux/amd64"` to `wit_search_code` or `wit_ast` for
+  production Go files. Check `coverage.unknown_build` for files that need
+  further build settings.
 
 The same options work with Code Mode's `searchCode`, `context` and `ast`.
 
@@ -416,21 +429,48 @@ wit cat -r ratatui/ratatui src/main.rs --ignore 'src/main.rs'   # blocked (expli
 
 | Command | Alias | Description |
 |---------|-------|-------------|
-| `search` | `s` | Find GitHub repositories via the GitHub REST search API |
+| `session` | | Reuse a pinned snapshot in RAM |
+| `search` | `s` | Find repositories |
 | `branches` | | List remote branches with default-branch comparison metadata |
-| `cache` | `c` | Refill the disk cache (cloud pack, else GitHub clone) or pin a memory snapshot |
-| `tree` | `t` | Show the file tree of a repository (or subtree). Use -l for line counts |
-| `ls` | | List directory contents (non-recursive). Use -l for file sizes |
-| `cat` | | Read a file or several line ranges from one commit |
-| `rg` | `grep` | Search file contents (ripgrep-style). Use -l to find files, -g to filter by type |
-| `sed` | | Extract or transform file content using sed scripts (POSIX-style, Rust regex) |
-| `head` | | Print the first N lines of a file (default: 10) |
-| `tail` | | Print the last N lines of a file, or from line N onward |
-| `ast` | | AST-backed search: list definitions or run tree-sitter queries |
-| `skill` | | Manage the wit agent skill |
+| `cache` | `c` | Refresh or pin a snapshot |
+| `tree` | `t` | List paths recursively |
+| `ls` | | List a directory |
+| `cat` | | Read files or line ranges |
+| `rg` | `grep` | Search file contents |
+| `sed` | | Transform text with sed |
+| `head` | | Read the first lines |
+| `tail` | | Read the last lines |
+| `ast` | | Find definitions or query syntax |
+| `skill` | | Manage the agent skill |
 | `mcp` | | Start wit MCP (direct by default; Code Mode experimental) |
 
 This table mirrors `wit --help`; `crates/wit/tests/cli_help.rs` fails when they differ, and snapshots every command's `--help` under `crates/wit/tests/snapshots/help/` (regenerate with `WIT_UPDATE_HELP_SNAPSHOTS=1 cargo test -p wit --test cli_help`).
+
+### session
+
+Use one process for follow-up questions against a public repository.
+The first line on stderr names the pinned commit. Each completed command
+reports its input line and abbreviated commit after flushing stdout.
+
+```bash
+wit session pallets/flask --scope src/flask \
+  --ref 49943b5a94413a530761350f04e896f76e8d620e <<'WIT'
+rg TRAP_HTTP_EXCEPTIONS src/flask/app.py
+cat --lines 228-229 src/flask/app.py
+ast symbols --name '^Flask$' src/flask/app.py
+WIT
+```
+
+Pass the repository, `--ref` and optional `--scope DIR` once. Paths stay
+relative to the repository root. Send one command per line, up to 64 KiB,
+with shell-style quoting and an optional leading `wit`. Supported commands
+are `rg`, `ls`, `tree`, `cat`, `head`, `tail`, `ast` and read-only `sed`.
+No shell expansion, local script files or nested stdin readers. Put
+`--ignore` on the session to exclude paths throughout the investigation.
+
+The file index and an 8 MiB blob cache live in RAM. Evicted files can be
+fetched again at the same commit. EOF or a command error ends the session.
+Start another to refresh. Independent processes keep their own caches.
 
 ### search (alias: s)
 
@@ -540,7 +580,8 @@ path for this optimization. Missing or incomplete batches fall back to REST.
 Anonymous and enterprise reads use REST. Memory scans skip binary and oversized files
 (1 MiB per file) and fail on unreadable API results. Narrow paths and
 globs to reduce transfers. The memory backend still downloads entire
-selected files before slicing them and does not persist between commands.
+selected files before slicing them. Use `wit session` to share the index
+and cached files across reads in the same process.
 
 Memory covers `tree` / `ls` / `cat` / `rg` / `sed` / `head` / `tail` / `ast` (including `--ref`, `--ignore`, `-l`, and `-n` where those flags apply). `wit cache --backend memory` pins/opens the in-memory snapshot (tree only, with the commit to reuse via `--ref`) instead of cloning. `wit branches --backend memory` lists branches via the GitHub API. `wit search` always uses the GitHub REST API and never needs the disk cache.
 
@@ -581,6 +622,28 @@ wit ls -l -r ratatui/ratatui src             # With line counts and token estima
 ```
 
 ### cat
+
+To investigate a Python failure, pipe a traceback or issue report into
+`cat --traceback`. For [Click issue 2742](https://github.com/pallets/click/issues/2742)
+this reads the call on line 869 and its caller on line 83.
+
+```bash
+gh issue view 2742 -R pallets/click --json body --jq .body | \
+  wit cat --traceback -n --backend memory pallets/click
+```
+
+Wit uses an explicit `--ref` or an unambiguous numeric tag reported for the
+repository name, such as `click: 8.1.7` or `click==8.1.7`. Supply the tag
+yourself when package and repository names differ or the tag needs a `v`.
+Wit never silently uses the default branch. It matches installed package
+paths against the repository, checks quoted source, and reads at most two
+files in the last matching stack. Missing echoes are marked unverified.
+An ambiguous, blank or contradictory crash location produces an error.
+If only the caller is uncertain, the crash excerpt says so.
+
+Input is limited to 64 KiB and 128 Python frames. Use only the relevant
+stack when passing reports that might contain unrelated private data.
+The mapper reads indexed repository files, never local paths from the stack.
 
 After a search, pass the relevant locations to `cat --ranges` together.
 Wit resolves the commit once, reads each distinct file once and prints
@@ -625,6 +688,7 @@ wit cat -b -r ratatui/ratatui README.md            # Number non-blank lines only
 |      | `--ref` | Branch, tag, or full commit SHA to read instead of the default branch (alias `--branch`) |
 | `-L` | `--lines` | Select one range in one file |
 | | `--ranges` | Read one or more `path:start-end` excerpts together |
+| | `--traceback` | Locate a Python crash and its caller from stdin at the reported revision |
 | `-n` | `--number` | Number all output lines |
 | `-b` | `--number-nonblank` | Number non-blank lines only (overrides -n) |
 | `-s` | `--squeeze-blank` | Suppress repeated empty lines |
@@ -661,7 +725,44 @@ definitions, including relative imports and same-package imports in root or
 Dynamic bindings, ambiguous targets, exclusions and cycles are unresolved.
 No Python code is executed.
 
+#### Selecting a Go target
+
+Pass `--go-target OS[/ARCH]` to `ast symbols`, `ast query` or `rg`. At
+this commit, the same symbol has separate Unix, Windows and Plan 9 bodies.
+
+```bash
+wit ast symbols --go-target linux/amd64 --name '^openFileNolog$' \
+  golang/go src/os --backend memory \
+  --ref 203c30e5a71d9c7be4c271af79364a1120c6c541
+```
+
+This selects production `.go` files using filename suffixes and
+`//go:build` or legacy `// +build` headers. Go's `unix` tag and OS aliases
+apply. `_test.go` files and known mismatches are excluded. An unresolved
+condition, such as an unspecified CPU, `cgo`, a toolchain version or a
+custom tag, is a reported gap. Use `--show-skipped` to see paths and
+inspect them directly if needed. Wit does not run a compiler, resolve
+the package graph or check whether the OS and CPU pair can be built.
+
 ### rg
+
+To check a rule against a test, use `--pair-tests` with **one exact,
+case-sensitive identifier**. A single lookup shows Flask's disabled
+default, the condition that enables trapping, and the test that sets
+the flag and expects `NotFound` after a 404.
+
+```bash
+wit rg --pair-tests TRAP_HTTP_EXCEPTIONS pallets/flask src tests \
+  --backend memory --ref 49943b5a94413a530761350f04e896f76e8d620e
+```
+
+Wit searches the languages supported by `ast` and keeps up to one
+assignment, one production use and one test. It favors conditions and
+tests with visible checks, with up to 24 lines around the test hit.
+Names, paths and nearby syntax are clues. Verify the excerpts before
+inferring runtime behavior. Wit never runs the test. A missing side is
+reported when only production or only test code matches. Use the usual
+path, glob and ignore filters to narrow the search.
 
 `wit grep` is an alias for `wit rg`. Both recurse by default. Add `--heading`
 to print each path once, with `N:` for matches and `N-` for context. `-m` counts matches
@@ -713,6 +814,8 @@ and `!*.rs` to exclude Rust files. Invalid patterns report an error.
 | `-v` | `--invert-match` | Show non-matching lines |
 | `-m` | `--max-count` | Maximum matches to show; omit for unlimited, use `0` for no matches |
 | `-W` | `--function-context` | Show the enclosing function or method with its line range |
+|      | `--pair-tests` | Pair one identifier with production and test excerpts |
+|      | `--go-target OS[/ARCH]` | Search production Go files for the target |
 |      | `--show-skipped` | List skipped files and reasons on stderr |
 | `-C` | `--context` | Lines of context before and after matches |
 | `-B` | `--before-context` | Lines of context before matches |
@@ -775,6 +878,11 @@ wit tail -p 100 -r ratatui/ratatui src/lib.rs       # From line 100 to end
 ```
 crates/wit/src/
 ├── cli.rs           # CLI entry point
+├── quick_help.rs    # Short examples for -h
+├── session.rs       # Reuse a pinned public snapshot across stdin commands
+├── evidence.rs      # Paired production and test excerpts
+├── traceback.rs     # Python stack frame matching
+├── go_target.rs     # Go filename and header constraints
 ├── bin/wit-mcp.rs   # stdio MCP server entry point
 ├── lib.rs           # Library exports (gitops, MCP, sed, search, search_run)
 ├── mcp.rs           # Agent-native MCP v2 snapshots, tools, cursors, and budgets
@@ -801,6 +909,7 @@ covered by integration tests. Normal Cargo builds do not require Verus.
 ## Dependencies
 
 - `clap` - CLI argument parsing
+- `shell-words` - Quoted session arguments
 - `gix` (gitoxide) - Bare clone + tree traversal + blob reading
 - `octocrab` - GitHub REST API (`wit search`)
 - `reqwest` - HTTP client (grep.app in `wits`; other HTTP in wit)

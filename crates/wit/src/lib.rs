@@ -2,7 +2,9 @@ pub mod ast;
 pub mod codemode;
 pub mod codemode_policy;
 pub mod coverage;
+pub mod evidence;
 pub mod gitops;
+pub mod go_target;
 pub mod mcp;
 mod mcp_text;
 pub mod operation_context;
@@ -13,6 +15,7 @@ pub mod search_run;
 pub mod sed;
 pub mod snapshot;
 mod tls;
+pub mod traceback;
 
 #[cfg(test)]
 #[path = "../../test_cache.rs"]

@@ -6767,6 +6767,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shell-words",
  "streaming-iterator",
  "tempfile",
  "tokio",

@@ -32,7 +32,7 @@
     "example": "await codemode.wit.searchCode({ snapshot_id, queries: ['pub struct'], path_prefix: 'src', exclude: ['**/tests/**'] })",
     "name": "searchCode",
     "operation": "wit_search_code",
-    "signature": "searchCode({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, context_lines?, function_context?, show_skipped?, cursor?, max_results?, max_bytes? })"
+    "signature": "searchCode({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, go_target?, context_lines?, function_context?, show_skipped?, cursor?, max_results?, max_bytes? })"
   },
   {
     "description": "Read a one-based inclusive line range of one file",
@@ -46,13 +46,13 @@
     "example": "await codemode.wit.ast({ snapshot_id, path: 'src', kinds: ['fn'], name: '^render$' })",
     "name": "ast",
     "operation": "wit_ast",
-    "signature": "ast({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, query?, kinds?, name?, export?, globs?, exclude?, max_files?, show_skipped?, cursor?, max_items?, max_bytes? })"
+    "signature": "ast({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, go_target?, query?, kinds?, name?, export?, globs?, exclude?, max_files?, show_skipped?, cursor?, max_items?, max_bytes? })"
   },
   {
-    "description": "Gather deterministic ranked multi-file evidence from a snapshot; use when one answer needs several bounded supporting snippets",
+    "description": "Rank source snippets across files. Use pair_tests for one identifier and its test, or traceback for Python crash frames.",
     "example": "await codemode.wit.context({ snapshot_id, queries: ['backend'], max_results: 10 })",
     "name": "context",
     "operation": "wit_context",
-    "signature": "context({ snapshot_id, queries, globs?, context_lines?, show_skipped?, cursor?, max_results?, max_bytes? })"
+    "signature": "context({ snapshot_id, queries?, pair_tests?, traceback?, globs?, context_lines?, show_skipped?, cursor?, max_results?, max_bytes? })"
   }
 ]

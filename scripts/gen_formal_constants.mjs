@@ -442,6 +442,8 @@ const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\
 const cliRel = "crates/wit/src/cli.rs";
 const cli = read(cliRel);
 const memorySources = [
+  read("crates/wit/src/session.rs"),
+  read("crates/wit/src/cat.rs"),
   read("crates/wit/src/snapshot/memory_ops.rs"),
   read("crates/wit/src/snapshot/branches.rs"),
   read("crates/wit-snapshot/src/memory.rs"),

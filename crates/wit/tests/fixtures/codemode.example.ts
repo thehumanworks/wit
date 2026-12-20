@@ -60,6 +60,23 @@ async function inspectRepository(): Promise<string> {
     max_results: 10,
   });
 
+  await codemode.wit.context({
+    snapshot_id: "pallets/flask",
+    queries: ["TRAP_HTTP_EXCEPTIONS"],
+    pair_tests: true,
+  });
+  await codemode.wit.context({
+    snapshot_id: "pallets/click@8.1.7",
+    traceback: 'File "src/click/types.py", line 869, in convert',
+  });
+  const target = await codemode.wit.ast({
+    snapshot_id: "golang/go",
+    path: "src/os",
+    name: "^openFileNolog$",
+    go_target: "linux/amd64",
+  });
+  const unknown: number | undefined = target.coverage?.unknown_build;
+  void unknown;
   const repositoryName: string | undefined = repositories.items[0]?.full_name;
   const resolvedRef: string | undefined = refs.items[0]?.resolved_ref;
   const readText: string = read.text;

@@ -22,7 +22,7 @@ export type CompactReadTextPage = { api_version: string; blob_sha?: string | nul
 
 export type ContextItem = { blob_sha: string; commit_sha: string; end_line: number; lines: Array<SourceLine>; path: string; queries: Array<string>; ranking_reasons: Array<string>; repo: string; score: number; snapshot_id: string; start_line: number };
 
-export type Coverage = { binary: number; complete: boolean; file_limit_reached?: boolean; oversized: number; paths_truncated?: boolean; query_status?: Array<QueryStatus>; skipped_files: number; skipped_paths?: Array<SkippedPath> };
+export type Coverage = { binary: number; complete: boolean; file_limit_reached?: boolean; oversized: number; paths_truncated?: boolean; query_status?: Array<QueryStatus>; skipped_files: number; skipped_paths?: Array<SkippedPath>; unknown_build?: number };
 
 export type Freshness = "allow_stale" | "require_fresh";
 
@@ -44,7 +44,7 @@ export type RepositoryItem = { description?: string | null; full_name: string; h
 
 export type SearchItem = { blob_sha: string; commit_sha: string; end_line: number; function?: FunctionContext | null; lines: Array<SourceLine>; match_line: number; path: string; query: string; repo: string; snapshot_id: string; start_line: number };
 
-export type SkipReason = "oversized" | "binary";
+export type SkipReason = "oversized" | "binary" | "unknown_build";
 
 export type SkippedPath = { path: string; reason: SkipReason };
 
@@ -72,7 +72,7 @@ export type ListInput = { cursor?: string | null; depth?: number | null; format?
 
 export type ListResult = StructuredListPage | CompactListPage;
 
-export type SearchCodeInput = { context_lines?: number | null; cursor?: string | null; exclude?: Array<string>; function_context?: boolean; glob?: string | null; globs?: Array<string>; include_rendered_text?: boolean; max_bytes?: number | null; max_results?: number | null; path_prefix?: string | null; queries: Array<string>; show_skipped?: boolean; snapshot_id: string };
+export type SearchCodeInput = { context_lines?: number | null; cursor?: string | null; exclude?: Array<string>; function_context?: boolean; glob?: string | null; globs?: Array<string>; go_target?: string | null; include_rendered_text?: boolean; max_bytes?: number | null; max_results?: number | null; path_prefix?: string | null; queries: Array<string>; show_skipped?: boolean; snapshot_id: string };
 
 export type SearchCodeResult = { api_version: string; budget: BudgetInfo; coverage?: Coverage | null; has_more: boolean; items: Array<SearchItem>; next_cursor?: string | null; rendered_text?: string | null; returned_items: number };
 
@@ -80,11 +80,11 @@ export type ReadInput = { cursor?: string | null; end_line?: number | null; form
 
 export type ReadResult = StructuredReadPage | CompactReadTextPage | CompactReadLinesPage;
 
-export type AstInput = { cursor?: string | null; exclude?: Array<string>; export?: string | null; globs?: Array<string>; include_rendered_text?: boolean; kinds?: Array<string>; language?: string | null; max_bytes?: number | null; max_files?: number | null; max_items?: number | null; mode?: AstMode; name?: string | null; path?: string | null; query?: string | null; show_skipped?: boolean; snapshot_id: string };
+export type AstInput = { cursor?: string | null; exclude?: Array<string>; export?: string | null; globs?: Array<string>; go_target?: string | null; include_rendered_text?: boolean; kinds?: Array<string>; language?: string | null; max_bytes?: number | null; max_files?: number | null; max_items?: number | null; mode?: AstMode; name?: string | null; path?: string | null; query?: string | null; show_skipped?: boolean; snapshot_id: string };
 
 export type AstResult = { api_version: string; budget: BudgetInfo; coverage?: Coverage | null; has_more: boolean; items: Array<AstItem>; next_cursor?: string | null; rendered_text?: string | null; returned_items: number };
 
-export type ContextInput = { context_lines?: number | null; cursor?: string | null; globs?: Array<string>; include_rendered_text?: boolean; max_bytes?: number | null; max_results?: number | null; queries: Array<string>; show_skipped?: boolean; snapshot_id: string };
+export type ContextInput = { context_lines?: number | null; cursor?: string | null; globs?: Array<string>; include_rendered_text?: boolean; max_bytes?: number | null; max_results?: number | null; pair_tests?: boolean; queries?: Array<string>; show_skipped?: boolean; snapshot_id: string; traceback?: string | null };
 
 export type ContextResult = { api_version: string; budget: BudgetInfo; coverage?: Coverage | null; has_more: boolean; items: Array<ContextItem>; next_cursor?: string | null; rendered_text?: string | null; returned_items: number };
 
@@ -115,7 +115,7 @@ export interface WitCodeModeApi {
   read(arguments: ReadInput & { format?: "text" }): Promise<CompactReadTextPage>;
   /** Structural search on a snapshot via tree-sitter: mode 'symbols' (default) returns definitions with exact ranges or traces a Python export. Mode 'query' runs a raw query. */
   ast(arguments: AstInput): Promise<AstResult>;
-  /** Gather deterministic ranked multi-file evidence from a snapshot; use when one answer needs several bounded supporting snippets */
+  /** Rank source snippets across files. Use pair_tests for one identifier and its test, or traceback for Python crash frames. */
   context(arguments: ContextInput): Promise<ContextResult>;
 }
 

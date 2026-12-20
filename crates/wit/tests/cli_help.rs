@@ -369,7 +369,7 @@ fn every_exposed_command_has_verified_contracts() {
         })
         .map(|path| format!("wit {}", path.join(" ")))
         .collect();
-    commands.extend(["wit-mcp", "wits", "code"].map(String::from));
+    commands.extend(["wit -h", "wit-mcp", "wits", "code"].map(String::from));
     commands.extend(
         wit::operation_registry::OPERATIONS
             .iter()
@@ -395,4 +395,36 @@ fn every_exposed_command_has_verified_contracts() {
         commands, documented,
         "update the Verus command contracts and coverage table"
     );
+}
+
+#[test]
+fn short_help_has_one_example_and_a_route_to_the_full_reference() {
+    for path in command_paths() {
+        let mut args: Vec<_> = path.iter().map(String::as_str).collect();
+        args.push("-h");
+        let output = wit(&args);
+        assert!(output.len() < 420, "{args:?}: {output}");
+        let reference = std::iter::once("wit")
+            .chain(path.iter().map(String::as_str))
+            .chain(["--help"])
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            output.lines().last(),
+            Some(format!("Full help: {reference}").as_str())
+        );
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| line.starts_with("wit ") || line.contains("| wit "))
+                .count(),
+            1,
+            "{args:?}: {output}"
+        );
+    }
+    assert_eq!(wit(&["grep", "-h"]), wit(&["rg", "-h"]));
+    let output = Command::new(env!("CARGO_BIN_EXE_wit")).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, wit(&["-h"]).as_bytes());
 }

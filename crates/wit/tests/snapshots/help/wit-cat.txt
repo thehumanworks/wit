@@ -1,17 +1,19 @@
-Read a file or several line ranges from one commit
+Read files or line ranges
 
 Usage: wit cat [OPTIONS] [REPO] <PATH>
        wit cat --ranges [OPTIONS] [REPO] <PATH:START-END>...
+       wit cat --traceback [--ref TAG] REPO < report.txt
 
 Arguments:
   [REPO|PATH]...  owner/repo and a path, or PATH:START-END operands with --ranges
 
 Options:
-      --hostname <HOSTNAME>    GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
+      --hostname <HOSTNAME>    GitHub host (overrides GH_HOST and GITHUB_HOST)
   -r, --repo <REPO>            Repository in "owner/repo" format
-      --ignore <PATH|GLOB>     Exclude files, directories, or glob patterns (repeatable)
+      --ignore <PATH|GLOB>     Exclude paths or globs (repeatable)
       --ref <REF>              Branch, tag, or full commit SHA to read (default: the repository default branch) [aliases: --branch]
       --refresh-cache          Refill the disk cache for the branch before reading (cloud pack, else GitHub clone); ignored with --backend memory
+      --traceback              Read a Python traceback from stdin. Uses --ref or an exact package version in the report
       --ranges                 Read several excerpts together, including repeated paths
   -n, --number                 Number all output lines
   -b, --number-nonblank        Number non-blank output lines only (overrides -n)
@@ -25,6 +27,7 @@ Options:
   -h, --help                   Print help
 
 Examples:
+  wit cat --traceback --ref 8.1.7 pallets/click < trace.txt
   wit cat owner/repo/README.md
   wit cat -n --lines 80-140 owner/repo src/main.rs
   wit cat --ranges owner/repo src/main.rs:10-16 tests/cli.rs:42 src/main.rs:90-95

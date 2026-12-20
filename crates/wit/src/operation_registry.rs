@@ -167,7 +167,7 @@ declare_operations! {
     SearchCode {
         name: "wit_search_code",
         code_method: "searchCode",
-        code_args: "({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, context_lines?, function_context?, show_skipped?, cursor?, max_results?, max_bytes? })",
+        code_args: "({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, go_target?, context_lines?, function_context?, show_skipped?, cursor?, max_results?, max_bytes? })",
         code_example: "({ snapshot_id, queries: ['pub struct'], path_prefix: 'src', exclude: ['**/tests/**'] })",
         description: "Search regexes, first hit per term before repeats. Check coverage before concluding absence. Narrow with path_prefix, glob/globs or exclude.",
         classification: Search,
@@ -189,7 +189,7 @@ declare_operations! {
     Ast {
         name: "wit_ast",
         code_method: "ast",
-        code_args: "({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, query?, kinds?, name?, export?, globs?, exclude?, max_files?, show_skipped?, cursor?, max_items?, max_bytes? })",
+        code_args: "({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, go_target?, query?, kinds?, name?, export?, globs?, exclude?, max_files?, show_skipped?, cursor?, max_items?, max_bytes? })",
         code_example: "({ snapshot_id, path: 'src', kinds: ['fn'], name: '^render$' })",
         description: "Structural search on a snapshot via tree-sitter: mode 'symbols' (default) returns definitions with exact ranges or traces a Python export. Mode 'query' runs a raw query.",
         classification: Search,
@@ -200,9 +200,9 @@ declare_operations! {
     Context {
         name: "wit_context",
         code_method: "context",
-        code_args: "({ snapshot_id, queries, globs?, context_lines?, show_skipped?, cursor?, max_results?, max_bytes? })",
+        code_args: "({ snapshot_id, queries?, pair_tests?, traceback?, globs?, context_lines?, show_skipped?, cursor?, max_results?, max_bytes? })",
         code_example: "({ snapshot_id, queries: ['backend'], max_results: 10 })",
-        description: "Gather deterministic ranked multi-file evidence from a snapshot; use when one answer needs several bounded supporting snippets",
+        description: "Rank source snippets across files. Use pair_tests for one identifier and its test, or traceback for Python crash frames.",
         classification: Search,
         handler: context,
         input: ContextArgs,

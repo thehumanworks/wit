@@ -282,6 +282,29 @@ impl<C> MemorySnapshot<C> {
         &self.limits
     }
 
+    /// Narrow a newly opened index, including when REST returned the full
+    /// repository instead of the requested subtree. Retain ancestor directories
+    /// so root listings still lead to the selected files.
+    pub fn restrict_to_directory(&mut self, directory: &str) -> SnapshotResult<()> {
+        let dir = normalize_repo_path(directory);
+        match self.nodes.get(&dir) {
+            None => return Err(SnapshotError::MissingPath(dir)),
+            Some(node) if node.kind != EntryKind::Dir => {
+                return Err(SnapshotError::Other(format!("not a directory: {dir}")));
+            }
+            Some(_) => {}
+        }
+        let prefix = format!("{dir}/");
+        self.nodes.retain(|path, _| {
+            path == &dir
+                || path.starts_with(&prefix)
+                || dir
+                    .strip_prefix(path.as_str())
+                    .is_some_and(|s| s.starts_with('/'))
+        });
+        Ok(())
+    }
+
     fn from_fixture(
         provenance: SnapshotProvenance,
         nodes: BTreeMap<String, TreeNode>,
@@ -351,6 +374,32 @@ impl<C> MemorySnapshot<C>
 where
     C: GitHubHttpClient + 'static,
 {
+    /// A caller-specific byte cap, like blob_text_by_sha, using the path
+    /// index instead of a linear walk to recover each blob's declared size.
+    pub async fn read_limited(&self, path: &str, max_bytes: u64) -> SnapshotResult<FileContent> {
+        let path = normalize_repo_path(path);
+        if path.is_empty() {
+            return Err(SnapshotError::NotAFile(
+                "path must identify a file".to_string(),
+            ));
+        }
+        let node = self
+            .nodes
+            .get(&path)
+            .ok_or_else(|| SnapshotError::MissingPath(path.clone()))?;
+        if node.kind != EntryKind::File {
+            return Err(SnapshotError::NotAFile(path));
+        }
+        let text = self.text(&node.sha, node.size, max_bytes, &path).await?;
+        Ok(FileContent {
+            path,
+            blob_sha: node.sha.clone(),
+            size_bytes: text.len() as u64,
+            text,
+            is_binary: false,
+        })
+    }
+
     /// Fetch and decode a blob by SHA (used by MCP list metadata / read-by-oid).
     pub async fn blob_text_by_sha(&self, sha: &str, max_bytes: u64) -> SnapshotResult<String> {
         let declared = self
@@ -753,29 +802,7 @@ where
     }
 
     async fn read(&self, path: &str) -> SnapshotResult<FileContent> {
-        let path = normalize_repo_path(path);
-        if path.is_empty() {
-            return Err(SnapshotError::NotAFile(
-                "path must identify a file".to_string(),
-            ));
-        }
-        let node = self
-            .nodes
-            .get(&path)
-            .ok_or_else(|| SnapshotError::MissingPath(path.clone()))?;
-        if node.kind != EntryKind::File {
-            return Err(SnapshotError::NotAFile(path));
-        }
-        let text = self
-            .text(&node.sha, node.size, self.limits.max_blob_bytes, &path)
-            .await?;
-        Ok(FileContent {
-            path,
-            blob_sha: node.sha.clone(),
-            size_bytes: text.len() as u64,
-            text,
-            is_binary: false,
-        })
+        self.read_limited(path, self.limits.max_blob_bytes).await
     }
 }
 

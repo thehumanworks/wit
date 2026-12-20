@@ -3,6 +3,6 @@ Print the wit skill (SKILL.md) to stdout
 Usage: wit skill load [OPTIONS]
 
 Options:
-      --hostname <HOSTNAME>  GitHub hostname (--hostname > GH_HOST > GITHUB_HOST > github.com)
-      --ignore <PATH|GLOB>   Exclude files, directories, or glob patterns (repeatable)
+      --hostname <HOSTNAME>  GitHub host (overrides GH_HOST and GITHUB_HOST)
+      --ignore <PATH|GLOB>   Exclude paths or globs (repeatable)
   -h, --help                 Print help

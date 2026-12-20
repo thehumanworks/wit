@@ -1,3 +1,6 @@
+#[path = "fixtures/investigation.rs"]
+mod investigation;
+
 use rmcp::{
     ServiceExt,
     model::{CallToolRequestParams, ReadResourceRequestParams, ResourceContents},
@@ -474,6 +477,46 @@ async fn wit_mcp_v2_snapshot_provenance_pagination_and_replay() -> anyhow::Resul
         assert_eq!(context["items"][0]["path"], "README.md");
         assert!(context["items"][0]["score"].as_i64().unwrap() > 0);
 
+        mark("wit_context paired and traceback evidence");
+        let pair = call_tool_json(
+            &client,
+            "wit_context",
+            object!({
+                "snapshot_id": snapshot_id, "queries": ["TRAP"], "pair_tests": true
+            }),
+        )
+        .await?;
+        assert_eq!(pair["returned_items"], 3);
+        assert_eq!(pair["items"][0]["ranking_reasons"][0], "assignment");
+        assert_eq!(pair["items"][2]["path"], "tests/test_rule.py");
+        let trace = call_tool_json(
+            &client,
+            "wit_context",
+            object!({
+                "snapshot_id": snapshot_id, "traceback": investigation::TRACE
+            }),
+        )
+        .await?;
+        assert_eq!(trace["returned_items"], 2);
+        assert_eq!(trace["items"][0]["commit_sha"], original_sha);
+        assert_eq!(trace["items"][1]["ranking_reasons"][0], "caller, line 9");
+        assert!(!trace.to_string().contains("/home/"));
+        let linux = call_tool_json(&client, "wit_ast", object!({
+            "snapshot_id": snapshot_id, "go_target": "linux", "name": "^OpenFile$", "max_files": 1
+        })).await?;
+        assert_eq!(linux["items"][0]["path"], "platform/open_unix.go");
+        assert_eq!(linux["coverage"]["unknown_build"], 1);
+        let windows = call_tool_json(
+            &client,
+            "wit_search_code",
+            object!({
+                "snapshot_id": snapshot_id, "go_target": "windows/amd64", "queries": ["OpenFile"]
+            }),
+        )
+        .await?;
+        assert_eq!(windows["returned_items"], 1);
+        assert_eq!(windows["items"][0]["path"], "platform/open_windows.go");
+
         mark("wit_ast symbols and query");
         let symbols = call_tool_json(
             &client,
@@ -675,6 +718,11 @@ fn seed_cached_repo(cache_dir: &Path) -> anyhow::Result<CachedRepoFixture> {
         worktree.join("high_matches.txt"),
         "high match\n".repeat(10_000),
     )?;
+    for (file, text) in investigation::FILES {
+        let path = worktree.join(file);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, text)?;
+    }
     run_git(&["add", "."], Some(&worktree))?;
     run_git(
         &[

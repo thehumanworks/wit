@@ -4,6 +4,7 @@ pub mod ast;
 pub mod cache;
 pub mod lines;
 pub mod mcp;
+pub mod navigation;
 pub mod paths;
 pub mod refs;
 pub mod rg;

@@ -9,6 +9,7 @@ use serde::Serialize;
 pub enum SkipReason {
     Oversized,
     Binary,
+    UnknownBuild,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -38,6 +39,9 @@ pub struct Coverage {
     pub oversized: usize,
     /// Includes non-UTF-8 blobs.
     pub binary: usize,
+    /// Files with unresolved Go build conditions, excluded from definite matches.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unknown_build: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub file_limit_reached: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -49,10 +53,30 @@ pub struct Coverage {
     pub query_status: Vec<QueryStatus>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Share the reason list in CLI and compact MCP text. Stay quiet about
+/// filters that did not cause any gaps in this particular scan.
+pub(crate) fn reasons(oversized: u64, binary: u64, build: u64) -> String {
+    [
+        (oversized, "oversized"),
+        (binary, "binary or non-UTF-8"),
+        (build, "unresolved Go build conditions"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{n} {what}"))
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
 #[derive(Default)]
 pub struct ScanReport {
     oversized: usize,
     binary: usize,
+    unknown_build: usize,
     paths: Vec<SkippedPath>,
     path_limit: usize,
     pub stopped: bool,
@@ -78,6 +102,7 @@ impl ScanReport {
         match reason {
             SkipReason::Oversized => self.oversized += 1,
             SkipReason::Binary => self.binary += 1,
+            SkipReason::UnknownBuild => self.unknown_build += 1,
         }
         if self.paths.len() < self.path_limit {
             self.paths.push(SkippedPath {
@@ -88,7 +113,7 @@ impl ScanReport {
     }
 
     pub(crate) fn coverage(&self, has_more: bool, delivered: usize) -> Coverage {
-        let skipped_files = self.oversized + self.binary;
+        let skipped_files = self.oversized + self.binary + self.unknown_build;
         let complete = wit_contracts::rg::complete(has_more, self.stopped, skipped_files);
         let mut query_status = Vec::new();
         if self.first_hits.len() > 1 {
@@ -106,6 +131,7 @@ impl ScanReport {
             skipped_files,
             oversized: self.oversized,
             binary: self.binary,
+            unknown_build: self.unknown_build,
             file_limit_reached: self.stopped,
             skipped_paths: self.paths.clone(),
             paths_truncated: self.path_limit != 0 && skipped_files > self.paths.len(),
@@ -115,7 +141,7 @@ impl ScanReport {
 
     /// Keep stdout suitable for piping, even when the result is empty.
     pub fn warn(&self, limit: &str) {
-        let skipped = self.oversized + self.binary;
+        let skipped = self.oversized + self.binary + self.unknown_build;
         if wit_contracts::rg::complete(false, self.stopped, skipped) {
             return;
         }
@@ -129,14 +155,17 @@ impl ScanReport {
                 ""
             };
             let noun = if skipped == 1 { "file" } else { "files" };
-            eprintln!(
-                "warning: incomplete search, skipped {skipped} {noun} ({} oversized, {} binary or non-UTF-8){hint}",
-                self.oversized, self.binary
+            let details = reasons(
+                self.oversized as u64,
+                self.binary as u64,
+                self.unknown_build as u64,
             );
+            eprintln!("warning: incomplete search, skipped {skipped} {noun} ({details}){hint}");
             for entry in &self.paths {
                 let reason = match entry.reason {
                     SkipReason::Oversized => "oversized",
                     SkipReason::Binary => "binary or non-UTF-8",
+                    SkipReason::UnknownBuild => "unresolved Go build conditions",
                 };
                 eprintln!("skipped ({reason}): {}", entry.path);
             }

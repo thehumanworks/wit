@@ -92,6 +92,65 @@ impl Format {
     }
 }
 
+pub(super) async fn traceback(
+    repo: &str,
+    reference: Option<&str>,
+    ignore: &[String],
+    backend: CliSnapshotBackend,
+    mode: CacheAcquisitionMode,
+) -> anyhow::Result<Vec<wit::evidence::Snippet>> {
+    use std::io::{IsTerminal, Read};
+    use wit::traceback::{MAX_INPUT, Traceback};
+    split_owner_repo(repo)?;
+    let mut input = String::new();
+    ensure!(
+        !std::io::stdin().is_terminal(),
+        "pipe a Python traceback on stdin"
+    );
+    std::io::stdin()
+        .lock()
+        .take(MAX_INPUT as u64 + 1)
+        .read_to_string(&mut input)?;
+    let mut trace = Traceback::parse(&input, repo, reference).map_err(anyhow::Error::msg)?;
+    let ignore = IgnoreMatcher::new(ignore)?;
+    eprintln!("traceback: ref={}", trace.reference);
+    match backend {
+        CliSnapshotBackend::Disk => {
+            let disk = open_disk_repo(repo, Some(&trace.reference), mode).await?;
+            for (path, _) in wit::gitops::ops::sorted_blob_paths(&disk)? {
+                if !ignore.is_ignored(&path) {
+                    trace.consider(&path, "");
+                }
+            }
+            trace
+                .resolve(|path, _| {
+                    std::future::ready(read_file(&disk, &path).map_err(|e| e.to_string()))
+                })
+                .await
+        }
+        CliSnapshotBackend::Memory => {
+            let snap = super::Memory::Once
+                .open(repo, Some(&trace.reference), &[], true)
+                .await?;
+            for entry in snap.walk_entries() {
+                if entry.kind == wit_snapshot::EntryKind::File && !ignore.is_ignored(&entry.path) {
+                    trace.consider(&entry.path, &entry.sha);
+                }
+            }
+            let snap = &snap;
+            trace
+                .resolve(|path, _| async move {
+                    snap.read(&path)
+                        .await
+                        .map(|f| f.text)
+                        .map_err(|e| e.to_string())
+                })
+                .await
+        }
+    }
+    .map_err(anyhow::Error::msg)
+}
+
 struct Excerpt {
     path: String,
     first: usize,
@@ -223,20 +282,30 @@ impl Batch {
                     "commit changed during cat --ranges, expected {commit}"
                 );
             }
-            let snapshot = &snap;
-            let mut reads = stream::iter(group)
-                .map(|path| async move { (path, read_memory_text(snapshot, path, &[]).await) })
-                .buffered(4);
-            while let Some((path, result)) = reads.next().await {
-                let content = result.with_context(|| format!("could not read {path}"))?;
-                self.select(path, &content, remaining)?;
-            }
+            self.read_group(&snap, group, remaining).await?;
+        }
+        Ok(())
+    }
+
+    async fn read_group<C: GitHubHttpClient + 'static>(
+        &mut self,
+        snapshot: &wit_snapshot::MemorySnapshot<C>,
+        group: &[String],
+        remaining: &mut usize,
+    ) -> anyhow::Result<()> {
+        let mut reads = stream::iter(group)
+            .map(|path| async move { (path, read_memory_text(snapshot, path, &[]).await) })
+            .buffered(4);
+        while let Some((path, result)) = reads.next().await {
+            let content = result.with_context(|| format!("could not read {path}"))?;
+            self.select(path, &content, remaining)?;
         }
         Ok(())
     }
 
     pub(super) async fn run(
         mut self,
+        memory: &super::Memory,
         backend: CliSnapshotBackend,
         reference: Option<&str>,
         mode: CacheAcquisitionMode,
@@ -251,6 +320,17 @@ impl Batch {
                 for path in &paths {
                     let content = read_file(&repo, path)?;
                     self.select(path, &content, &mut remaining)?;
+                }
+            }
+            CliSnapshotBackend::Memory if matches!(memory, super::Memory::Pinned(_)) => {
+                let snapshot = memory.open(&self.repo, reference, &paths, true).await?;
+                for group in paths.chunks(MAX_SCOPED_PATHS) {
+                    let entries = group
+                        .iter()
+                        .filter_map(|p| snapshot.entry(p))
+                        .collect::<Vec<_>>();
+                    snapshot.prefetch_files(&entries).await?;
+                    self.read_group(&snapshot, group, &mut remaining).await?;
                 }
             }
             CliSnapshotBackend::Memory => {

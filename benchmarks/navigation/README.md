@@ -243,6 +243,61 @@ NODE_PATH="$work/node_modules" node benchmarks/navigation/run.cjs 7
 bash benchmarks/navigation/large.sh
 ```
 
+## Pinned investigations on 20 December 2026
+
+[The replay](investigations.cjs) checks real public files against the CLI
+at [54c6ce2](https://github.com/thehumanworks/wit/commit/54c6ce2ad27bbd6199c5f55855b20bff812afeeb).
+It uses memory mode and checks that the cache directory stays empty.
+These are scripted lookups with known answers. They measure retrieval
+and do not estimate a model's success rate or latency.
+
+| Task | Previous tokens | New tokens | Check |
+| --- | ---: | ---: | --- |
+| Root `-h` output | 532 | 59 | One example and the command for full help |
+| Root `--help` output | 532 | 297 | All command names retained |
+| `-h` then a Flask search | 636 | 163 | Correct file, line 229 and disabled setting, zero retries |
+| `--help` then the same search | 636 | 401 | Same answer, zero retries |
+| Flask rule and override | 422 | 207 | Default, guard, override, 404 and expected exception |
+| Four reads of one Flask file | 406 | 266 | Identical stdout in a session |
+| Linux file opener | 160 | 142 | Unix implementation at line 246, with unresolved files flagged |
+| Windows file opener | 160 | 141 | Windows implementation at line 154, with unresolved files flagged |
+
+Counts use `o200k_base`. Task totals include command text, stdout and
+stderr. The session includes the input lines, without shell redirection
+syntax. The replay excludes setup and tool envelopes. For the rule, even
+the baseline has the advantage of knowing that `rg --heading -A 7` reaches
+[the last test line](https://github.com/pallets/flask/blob/49943b5a94413a530761350f04e896f76e8d620e/tests/test_basic.py#L1089-L1097).
+The Go baseline returns all three implementations, including Plan 9.
+Only one remains for each specified target. The Click replay uses the
+[reported stack](https://github.com/pallets/click/issues/2742) and verifies
+lines 869 and 83 at tag `8.1.7`. On the mismatching pinned revision the
+same input returns an error and no citation.
+
+The [session HTTP test](../../crates/wit/src/session.rs) counts requests
+for search, read, range read and symbol lookup over a 28-byte fixture.
+Four cold indexes made 16 requests and fetched 112 source bytes. The
+shared index made four requests and fetched 28 source bytes. This counts
+decoded file contents. Metadata, headers and compression affect wire size.
+Real results depend on cache eviction and authenticated batching.
+
+Use the prerequisites above and a signed-in GitHub CLI. Build both
+executables with the same profile, then run the replay.
+
+```bash
+set -e
+work=$(mktemp -d)
+mkdir "$work/base"
+git archive 54c6ce2 | tar -x -C "$work/base"
+export CARGO_TARGET_DIR="$work/build"
+cargo build --locked --manifest-path "$work/base/Cargo.toml" -p wit --bin wit
+cp "$work/build/debug/wit" "$work/before"
+cargo build --locked -p wit --bin wit
+npm install --prefix "$work" --ignore-scripts --no-audit --no-fund js-tiktoken@1.0.21
+WIT_BEFORE="$work/before" WIT_AFTER="$work/build/debug/wit" \
+  NODE_PATH="$work/node_modules" node benchmarks/navigation/investigations.cjs
+cargo test --locked -p wit --bin wit scoped_commands_read_one_tree
+```
+
 ## What to pursue next
 
 Keep the small set of familiar commands. Prioritize scoped reads and compact
@@ -250,4 +305,4 @@ evidence over adding more command families. Measure a held-out set of
 unfamiliar repositories and include discovery help, generated commands,
 network bytes and API quotas before deciding to change the default backend.
 The public-only memory mode still transfers whole selected files and loses
-its index when the command exits. These costs matter for repeated searches.
+its index when the process exits. Use `wit session` to keep it for follow-up reads.
