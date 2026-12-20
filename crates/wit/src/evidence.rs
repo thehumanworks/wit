@@ -1,7 +1,8 @@
-//! Small source-backed answers shared by CLI and MCP. These are candidates,
-//! not claims about which settings or tests ran.
+//! Source excerpts shared by CLI and MCP. These static matches need
+//! inspection before drawing conclusions about runtime behavior.
 use crate::ast::{AstLanguage, Functions};
 use regex::Regex;
+use tree_sitter::{Point, Tree};
 use wit_contracts::navigation::{Role, evidence};
 
 #[derive(Debug)]
@@ -37,7 +38,7 @@ impl Snippet {
 }
 
 struct Candidate {
-    rank: (u8, bool, bool),
+    rank: (u8, bool, bool, bool),
     snippet: Snippet,
 }
 
@@ -75,7 +76,9 @@ impl Pair {
             return;
         }
         let lines: Vec<_> = text.lines().collect();
-        let mut functions = None;
+        let Some((tree, functions)) = Functions::with_tree(path, text) else {
+            return;
+        };
         let test_file = is_test_path(path);
         let primary = !path.split('/').any(|s| {
             matches!(
@@ -84,20 +87,25 @@ impl Pair {
             )
         });
         for (index, line) in lines.iter().enumerate() {
-            let code = line.trim_start();
-            if code.starts_with('#')
-                || code.starts_with("//")
-                || code.starts_with("/*")
-                || code.starts_with("* ")
-            {
-                continue;
-            }
-            let Some(hit) = self.word.find(line) else {
+            let Some((hit, kind)) = self
+                .word
+                .find_iter(line)
+                .find_map(|hit| reference(&tree, text, index, hit).map(|kind| (hit, kind)))
+            else {
                 continue;
             };
-            let function = functions
-                .get_or_insert_with(|| Functions::for_file(path, text))
-                .enclosing(index, hit.start());
+            // A parameterized Python test can reference the setting only
+            // in its decorator, outside the function's ordinary source span.
+            let function = if let Reference::Parameter { first, definition } = kind {
+                functions
+                    .enclosing(definition.row, definition.column)
+                    .map(|mut f| {
+                        f.start_line = first + 1;
+                        f
+                    })
+            } else {
+                functions.enclosing(index, hit.start())
+            };
             let test = test_file
                 || function.as_ref().is_some_and(|f| {
                     f.name.starts_with("test_")
@@ -109,11 +117,7 @@ impl Pair {
                             .any(|s| matches!(s.trim(), "#[test]" | "#[tokio::test]" | "@Test"))
                 });
             let before = line[..hit.start()].trim_start();
-            let guard = [
-                "if ", "if(", "elif ", "else if ", "unless ", "switch ", "match ", "while ",
-            ]
-            .iter()
-            .any(|prefix| before.starts_with(prefix));
+            let guard = matches!(kind, Reference::Guard(_));
             let after = line[hit.end()..].trim_start_matches(['"', '\'', ' ', '\t']);
             let rhs = after.trim_start_matches([']', ' ', '\t']);
             // A type annotation alone (e.g. a parameter) supplies no value.
@@ -134,8 +138,20 @@ impl Pair {
                 (start, hi.min(start + 24))
             } else if assignment {
                 (index, index + 1)
+            } else if let Reference::Guard(start) = kind {
+                wit_contracts::lines::around(
+                    lines.len(),
+                    index,
+                    index.saturating_sub(start).min(3),
+                    2,
+                )
             } else {
-                wit_contracts::lines::around(lines.len(), index, 0, if guard { 2 } else { 1 })
+                wit_contracts::lines::around(
+                    lines.len(),
+                    index,
+                    0,
+                    if before.contains('=') { 3 } else { 1 },
+                )
             };
             let check = test && lines[range.0..range.1].iter().any(|s| has_check(s));
             let (role, strength) = evidence(test, assignment, guard, check);
@@ -151,7 +167,12 @@ impl Pair {
                     },
                 ),
             };
-            let rank = (strength, primary, test && assignment);
+            let rank = (
+                strength,
+                primary,
+                test && matches!(kind, Reference::Parameter { .. }),
+                test && assignment,
+            );
             if let Some(best) = &self.best[slot]
                 && (rank < best.rank
                     || (rank == best.rank
@@ -159,9 +180,16 @@ impl Pair {
             {
                 continue;
             }
+            let mut label = label.to_owned();
+            if test
+                && let Some(f) = function
+                && (range.0 + 1 > f.start_line || range.1 < f.end_line)
+            {
+                label.push_str(&format!(", truncated from {}-{}", f.start_line, f.end_line));
+            }
             self.best[slot] = Some(Candidate {
                 rank,
-                snippet: Snippet::new(path, oid, &lines, range, label.to_string()),
+                snippet: Snippet::new(path, oid, &lines, range, label),
             });
         }
     }
@@ -184,6 +212,65 @@ impl Pair {
         }
         items
     }
+}
+
+enum Reference {
+    Use,
+    Guard(usize),
+    Parameter { first: usize, definition: Point },
+}
+
+/// Check the syntax around the matched token. A comment may trail
+/// real code, and a setting name is often an exact quoted dictionary key.
+fn reference(tree: &Tree, text: &str, row: usize, hit: regex::Match<'_>) -> Option<Reference> {
+    let start = Point::new(row, hit.start());
+    let end = Point::new(row, hit.end());
+    let mut node = tree
+        .root_node()
+        .named_descendant_for_point_range(start, end)?;
+    loop {
+        let kind = node.kind();
+        if kind.ends_with("comment") {
+            return None;
+        }
+        if matches!(
+            kind,
+            "string"
+                | "string_literal"
+                | "raw_string_literal"
+                | "interpreted_string_literal"
+                | "template_string"
+                | "concatenated_string"
+        ) {
+            let literal = &text[node.byte_range()];
+            if literal.trim_matches(['\'', '"', '`']) != hit.as_str()
+                || node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "expression_statement")
+            {
+                return None;
+            }
+        }
+        let Some(parent) = node.parent() else {
+            break;
+        };
+        if kind == "decorator"
+            && parent.kind() == "decorated_definition"
+            && text[node.byte_range()].contains("parametrize(")
+            && let Some(definition) = parent.child_by_field_name("definition")
+            && definition.kind() == "function_definition"
+        {
+            return Some(Reference::Parameter {
+                first: node.start_position().row,
+                definition: definition.start_position(),
+            });
+        }
+        if parent.child_by_field_name("condition") == Some(node) {
+            return Some(Reference::Guard(parent.start_position().row));
+        }
+        node = parent;
+    }
+    Some(Reference::Use)
 }
 
 fn is_test_path(path: &str) -> bool {
@@ -266,6 +353,65 @@ mod tests {
         assert_eq!(items[1].label, "guard");
         assert_eq!(items[2].path, "tests.py");
         assert!(items[2].label.contains("no check"));
+    }
+
+    #[test]
+    fn skip_docstrings_comments_and_log_messages_but_keep_quoted_keys_and_multiline_guards() {
+        let mut pair = Pair::new("FEATURE").unwrap();
+        pair.observe("a.py", "a", "def check():\n    \"\"\"See FEATURE.\n    FEATURE = True\n    \"\"\"\n    print('enable FEATURE')\n    x = 1  # FEATURE = True\n    value = config['FEATURE']\n");
+        pair.observe(
+            "b.ts",
+            "b",
+            "/*\n FEATURE = true\n */\nconst FEATURE = false;\n",
+        );
+        let items = pair.finish();
+        assert_eq!((items[0].path.as_str(), items[0].start), ("b.ts", 4));
+        assert_eq!((items[1].path.as_str(), items[1].start), ("a.py", 7));
+        let mut pair = Pair::new("FEATURE").unwrap();
+        pair.observe(
+            "a.py",
+            "a",
+            "if (\n    debug or opts['FEATURE']\n):\n    activate()\n",
+        );
+        let items = pair.finish();
+        assert_eq!((items[0].start, items[0].end()), (1, 4));
+        assert!(items[0].label.starts_with("guard"));
+    }
+
+    #[test]
+    fn setting_in_a_parameter_list_carries_the_test_that_exercises_both_outcomes() {
+        let mut pair = Pair::new("FEATURE").unwrap();
+        pair.observe(
+            "tests/test_a.py",
+            "a",
+            "def test_other():\n    settings.FEATURE = True\n    assert cleanup()\n",
+        );
+        pair.observe("tests/test_b.py", "b", "def previous(): pass\n@pytest.mark.parametrize('key', ['FEATURE', None])\ndef test_behavior(key):\n    if key:\n        assert fails(key)\n    else:\n        assert succeeds()\n");
+        let hits = pair.finish();
+        assert_eq!(hits.len(), 1);
+        let test = &hits[0];
+        assert_eq!(
+            (test.path.as_str(), test.start, test.end()),
+            ("tests/test_b.py", 2, 7)
+        );
+        assert!(test.lines[0].contains("parametrize"));
+        assert!(test.lines[5].contains("succeeds"));
+    }
+
+    #[test]
+    fn a_long_test_reports_the_complete_definition_range() {
+        let mut pair = Pair::new("FEATURE").unwrap();
+        pair.observe(
+            "tests/test_app.py",
+            "a",
+            &format!(
+                "def test_app():\n    FEATURE = True\n    assert FEATURE\n{}",
+                "    step()\n".repeat(40)
+            ),
+        );
+        let items = pair.finish();
+        assert_eq!(items[0].lines.len(), 24);
+        assert!(items[0].label.contains("truncated from 1-43"));
     }
 
     #[test]

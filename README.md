@@ -758,11 +758,12 @@ wit rg --pair-tests TRAP_HTTP_EXCEPTIONS pallets/flask src tests \
 
 Wit searches the languages supported by `ast` and keeps up to one
 assignment, one production use and one test. It favors conditions and
-tests with visible checks, with up to 24 lines around the test hit.
-Names, paths and nearby syntax are clues. Verify the excerpts before
-inferring runtime behavior. Wit never runs the test. A missing side is
-reported when only production or only test code matches. Use the usual
-path, glob and ignore filters to narrow the search.
+tests with visible checks. A setting in a pytest parameter list can lead
+directly to the test body. Test excerpts show up to 24 lines and mark
+cuts in a known function. Wit skips comments and prose in docstrings.
+Check the excerpts before inferring runtime behavior. Wit never runs the
+test. A missing side is reported when only production or only test code
+matches. Use the usual path, glob and ignore filters to narrow the search.
 
 `wit grep` is an alias for `wit rg`. Both recurse by default. Add `--heading`
 to print each path once, with `N:` for matches and `N-` for context. `-m` counts matches

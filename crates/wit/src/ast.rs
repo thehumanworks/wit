@@ -398,6 +398,15 @@ pub fn symbols(
     filter: &SymbolFilter,
 ) -> Result<Vec<AstSymbol>, AstError> {
     let tree = parse(language, source)?;
+    symbols_in_tree(language, source, &tree, filter)
+}
+
+fn symbols_in_tree(
+    language: AstLanguage,
+    source: &str,
+    tree: &Tree,
+    filter: &SymbolFilter,
+) -> Result<Vec<AstSymbol>, AstError> {
     let grammar = language.grammar();
     let query = Query::new(&grammar, language.symbol_query())
         .map_err(|err| AstError::Query(format!("built-in symbol query for {language}: {err}")))?;
@@ -505,21 +514,27 @@ pub(crate) struct Functions(Vec<AstSymbol>);
 
 impl Functions {
     pub fn for_file(path: &str, source: &str) -> Self {
-        let Some(lang) = AstLanguage::from_path(path) else {
-            return Self(Vec::new());
-        };
+        Self::with_tree(path, source).map_or_else(|| Self(Vec::new()), |(_, functions)| functions)
+    }
+
+    /// Keep the syntax tree when the caller also needs to distinguish
+    /// executable references from comments, strings or documentation.
+    pub fn with_tree(path: &str, source: &str) -> Option<(Tree, Self)> {
+        let lang = AstLanguage::from_path(path)?;
+        let tree = parse(lang, source).ok()?;
         let arrows = matches!(
             lang,
             AstLanguage::JavaScript | AstLanguage::TypeScript | AstLanguage::Tsx
         );
-        let mut definitions = symbols(lang, source, &SymbolFilter::default()).unwrap_or_default();
+        let mut definitions =
+            symbols_in_tree(lang, source, &tree, &SymbolFilter::default()).unwrap_or_default();
         definitions.retain(|s| {
             matches!(
                 s.kind.as_str(),
                 "fn" | "def" | "method" | "func" | "function" | "constructor"
             ) || (arrows && s.kind == "const")
         });
-        Self(definitions)
+        Some((tree, Self(definitions)))
     }
 
     pub fn enclosing(&self, line_index: usize, column: usize) -> Option<FunctionContext> {
