@@ -110,6 +110,15 @@ pub fn agent_text(value: &Value) -> String {
     let Value::Object(top) = value else {
         return value.to_string();
     };
+    // Dependency opens repeat the full upstream commit in several fields.
+    // Keep the reusable id and the exact consumer evidence once each.
+    if let Some(id) = top.get("snapshot_id").and_then(Value::as_str)
+        && let Some(evidence) = top.get("dependency")
+        && let Ok(evidence) =
+            serde_json::from_value::<crate::dependency::Evidence>(evidence.clone())
+    {
+        return format!("snapshot_id: {id}\nlocked by {evidence}");
+    }
     let mut shared = top.clone();
     let items = match shared.remove("items") {
         Some(Value::Array(items)) => Some(items),

@@ -72,7 +72,7 @@ Direct mode (the default and recommendation for simple calls) exposes these eigh
 
 - `wit_find_repositories`: discover owner/repo when unknown.
 - `wit_refs`: discover default branch, branches, and tags.
-- `wit_open`: pin a default branch, named branch, tag, or full commit SHA into an immutable server-lifetime snapshot.
+- `wit_open`: pin a default branch, named branch, tag, or full commit SHA into an immutable server-lifetime snapshot. Set `dependency` to open a locked Cargo or npm package instead. Pass `from` with the importing file to disambiguate versions.
 - `wit_list`: bounded structure listing with explicit depth.
 - `wit_search_code`: multi-query regex search with the first hit per term before repeats, optional function context and explicit scan coverage.
 - `wit_read`: explicit one-based inclusive line-range read with provenance.

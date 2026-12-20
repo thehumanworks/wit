@@ -4,6 +4,7 @@ Usage: wit [OPTIONS] <COMMAND>
 
 Commands:
   session   Reuse a pinned snapshot in RAM
+  dep       Follow a Cargo or npm dependency to its GitHub commit
   search    Find repositories [aliases: s]
   branches  List remote branches with default-branch comparison metadata
   cache     Refresh or pin a snapshot [aliases: c]

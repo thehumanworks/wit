@@ -24,6 +24,8 @@ export type ContextItem = { blob_sha: string; commit_sha: string; end_line: numb
 
 export type Coverage = { binary: number; complete: boolean; file_limit_reached?: boolean; oversized: number; paths_truncated?: boolean; query_status?: Array<QueryStatus>; skipped_files: number; skipped_paths?: Array<SkippedPath>; unknown_build?: number };
 
+export type Evidence = { consumer: string; line: number; lockfile: string; manifest?: string | null; package: string; source_root?: string | null; version: string };
+
 export type Freshness = "allow_stale" | "require_fresh";
 
 export type FunctionContext = { end_line: number; name: string; start_line: number; truncated: boolean };
@@ -64,9 +66,9 @@ export type RefsInput = { cursor?: string | null; include_rendered_text?: boolea
 
 export type RefsResult = { api_version: string; budget: BudgetInfo; coverage?: Coverage | null; has_more: boolean; items: Array<RefItem>; next_cursor?: string | null; rendered_text?: string | null; returned_items: number };
 
-export type OpenInput = { freshness?: Freshness; ref?: string | null; repo: string };
+export type OpenInput = { dependency?: string | null; freshness?: Freshness; from?: string | null; ref?: string | null; repo: string };
 
-export type OpenResult = { api_version: string; cache: CacheProvenance; capabilities: SnapshotCapabilities; commit_sha: string; repo: string; requested_ref: string; resolved_ref: string; snapshot_id: string };
+export type OpenResult = { api_version: string; cache: CacheProvenance; capabilities: SnapshotCapabilities; commit_sha: string; dependency?: Evidence | null; repo: string; requested_ref: string; resolved_ref: string; snapshot_id: string };
 
 export type ListInput = { cursor?: string | null; depth?: number | null; format?: ListFormat; include_metadata?: boolean; include_rendered_text?: boolean; max_bytes?: number | null; max_items?: number | null; path?: string | null; snapshot_id: string };
 
@@ -102,7 +104,7 @@ export interface WitCodeModeApi {
   findRepositories(arguments: FindRepositoriesInput): Promise<FindRepositoriesResult>;
   /** Discover default branch, branches, and tags, or resolve one ref before opening an immutable snapshot */
   refs(arguments: RefsInput): Promise<RefsResult>;
-  /** Open one immutable repository snapshot before listing, searching, or reading; reuse its snapshot_id to prevent mixed revisions */
+  /** Pin a repository or its locked Cargo or npm dependency. Reuse snapshot_id for reads at that commit */
   open(arguments: OpenInput): Promise<OpenResult>;
   /** List bounded repository structure from a snapshot with explicit depth; use format: 'paths' for a compact paths-only result */
   list(arguments: ListInput & { format: "paths" }): Promise<CompactListPage>;

@@ -145,9 +145,9 @@ declare_operations! {
     Open {
         name: "wit_open",
         code_method: "open",
-        code_args: "({ repo, ref?, freshness? })",
+        code_args: "({ repo, ref?, freshness?, dependency?, from? })",
         code_example: "({ repo: 'owner/repo' })",
-        description: "Open one immutable repository snapshot before listing, searching, or reading; reuse its snapshot_id to prevent mixed revisions",
+        description: "Pin a repository or its locked Cargo or npm dependency. Reuse snapshot_id for reads at that commit",
         classification: Snapshot,
         handler: open,
         input: OpenArgs,

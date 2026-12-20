@@ -14,11 +14,11 @@
     "signature": "refs({ repo, ref?, cursor?, max_items?, max_bytes? })"
   },
   {
-    "description": "Open one immutable repository snapshot before listing, searching, or reading; reuse its snapshot_id to prevent mixed revisions",
+    "description": "Pin a repository or its locked Cargo or npm dependency. Reuse snapshot_id for reads at that commit",
     "example": "await codemode.wit.open({ repo: 'owner/repo' })",
     "name": "open",
     "operation": "wit_open",
-    "signature": "open({ repo, ref?, freshness? })"
+    "signature": "open({ repo, ref?, freshness?, dependency?, from? })"
   },
   {
     "description": "List bounded repository structure from a snapshot with explicit depth; use format: 'paths' for a compact paths-only result",

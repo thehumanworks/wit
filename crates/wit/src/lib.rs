@@ -2,6 +2,7 @@ pub mod ast;
 pub mod codemode;
 pub mod codemode_policy;
 pub mod coverage;
+pub mod dependency;
 pub mod evidence;
 pub mod gitops;
 pub mod go_target;

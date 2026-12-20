@@ -443,6 +443,11 @@ const cliRel = "crates/wit/src/cli.rs";
 const cli = read(cliRel);
 const memorySources = [
   read("crates/wit/src/session.rs"),
+  read("crates/wit/src/dep.rs"),
+  read("crates/wit/src/dependency.rs"),
+  read("crates/wit/src/dependency/cargo.rs"),
+  read("crates/wit/src/dependency/npm.rs"),
+  read("crates/wit/src/dependency/registry.rs"),
   read("crates/wit/src/cat.rs"),
   read("crates/wit/src/snapshot/memory_ops.rs"),
   read("crates/wit/src/snapshot/branches.rs"),

@@ -151,6 +151,8 @@ impl WitOperations {
                 repo,
                 reference,
                 freshness: Freshness::default(),
+                dependency: None,
+                from: None,
             },
         ))
         .await?;
@@ -2317,6 +2319,8 @@ mod tests {
                     repo: "acme/demo".to_string(),
                     reference: None,
                     freshness: Freshness::AllowStale,
+                    dependency: None,
+                    from: None,
                 },
             )
             .await
@@ -3059,6 +3063,10 @@ pub struct OpenArgs {
     /// allow_stale uses branch cache SWR; require_fresh refreshes before pinning.
     #[serde(default)]
     pub freshness: Freshness,
+    /// Open a Cargo or npm dependency of repo at its locked commit. Accepts name@version.
+    pub dependency: Option<String>,
+    /// With dependency, an importing file, manifest, directory or lockfile.
+    pub from: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -3283,6 +3291,8 @@ pub struct OpenResponse {
     pub commit_sha: String,
     pub cache: CacheProvenance,
     pub capabilities: SnapshotCapabilities,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dependency: Option<crate::dependency::Evidence>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -3547,6 +3557,27 @@ impl WitOperations {
             .unwrap_or("HEAD")
             .to_string();
 
+        if let Some(import) = &args.dependency {
+            let backend = self.memory_backend()?;
+            let locked = context
+                .wait(Box::pin(crate::dependency::lookup(
+                    &backend,
+                    &args.repo,
+                    Some(&requested),
+                    import,
+                    args.from.as_deref(),
+                )))
+                .await?
+                .map_err(|e| format!("{e:#}"))?;
+            let snapshot = context
+                .wait(locked.open(&backend))
+                .await?
+                .map_err(|e| format!("{e:#}"))?;
+            return self.publish_memory(context, snapshot, Some(locked.evidence));
+        }
+        if args.from.is_some() {
+            return Err("from requires dependency".into());
+        }
         if self.snapshot_backend == CliSnapshotBackend::Memory {
             return self.open_memory(context, args.repo, requested).await;
         }
@@ -3610,6 +3641,7 @@ impl WitOperations {
             resolved_ref: resolved.resolved_ref,
             commit_sha,
             cache,
+            dependency: None,
             capabilities: SnapshotCapabilities {
                 branches: true,
                 tags: true,
@@ -3637,8 +3669,18 @@ impl WitOperations {
             .wait(backend.pin(&repo, branch))
             .await?
             .map_err(snapshot_error)?;
+        self.publish_memory(context, snapshot, None)
+    }
+
+    fn publish_memory(
+        &self,
+        context: &OperationContext,
+        snapshot: MemoryPin<ReqwestGitHubClient>,
+        dependency: Option<crate::dependency::Evidence>,
+    ) -> Result<OpenResponse, String> {
         context.check()?;
         let provenance = snapshot.provenance().clone();
+        let repo = provenance.repo.clone();
         let commit_sha = provenance.commit_sha.clone();
         let id = snapshot_id(&repo, &commit_sha);
         let record = SnapshotRecord::Memory {
@@ -3650,6 +3692,7 @@ impl WitOperations {
             api_version: "2".to_string(),
             snapshot_id: id,
             repo,
+            dependency,
             requested_ref: provenance.requested_ref,
             resolved_ref: provenance.resolved_ref,
             commit_sha,

@@ -430,6 +430,7 @@ wit cat -r ratatui/ratatui src/main.rs --ignore 'src/main.rs'   # blocked (expli
 | Command | Alias | Description |
 |---------|-------|-------------|
 | `session` | | Reuse a pinned snapshot in RAM |
+| `dep` | | Follow a Cargo or npm dependency to its GitHub commit |
 | `search` | `s` | Find repositories |
 | `branches` | | List remote branches with default-branch comparison metadata |
 | `cache` | `c` | Refresh or pin a snapshot |
@@ -473,6 +474,47 @@ search requests the complete tree and fails explicitly if GitHub truncates it.
 The directory index and an 8 MiB blob cache live in RAM. Evicted files can be
 fetched again at the same commit. EOF or a command error ends the session.
 Start another to refresh. Independent processes keep their own caches.
+
+### dep
+
+Follow a Cargo or npm import to the GitHub commit recorded for that dependency.
+For example, Codex pins a [fork of Crossterm](https://github.com/openai/codex/blob/ad29dc197acc3e38c27f01969b6826214825e188/codex-rs/Cargo.lock#L6704).
+This prints the definition from the fork, including its source range.
+
+```bash
+wit dep crossterm openai/codex --ref ad29dc197acc3e38c27f01969b6826214825e188 \
+  --from codex-rs/Cargo.lock -- ast symbols --source --name '^enable_raw_mode$' src/terminal.rs
+wit dep rand openai/codex --from codex-rs/tui/src/tui.rs
+wit dep follow-redirects axios/axios --from lib/adapters/http.js -- ls
+```
+
+Without a trailing command, stdout contains `owner/repo@SHA`. With `-- COMMAND`,
+stdout contains the result of one [session read](#session) against that commit.
+Use paths relative to the dependency repository. Stderr identifies the consumer
+commit and lockfile line, plus the upstream package directory when recorded.
+In MCP and Code Mode, pass `dependency` and optionally `from` to `wit_open`.
+Use the returned `snapshot_id` for upstream reads and `dependency` for the
+consumer evidence. The parent `ref` always selects the consuming project.
+
+- Supply a package name or an import path such as `crossterm::terminal` or
+  `@scope/package/subpath`. The package is resolved, with no inference about
+  conditional builds, re-exports or which functions run.
+- `--from FILE` selects the nearest lockfile. Rust uses the enclosing package,
+  including renamed and workspace dependencies. JavaScript and TypeScript
+  follow the nearest locked `node_modules` entry. A manifest or directory
+  also works. Pass a lockfile directly to skip discovery.
+- Without `--from`, Wit checks matching root lockfiles. When absent it looks
+  for up to eight nested locks in a complete tree. If several sources match,
+  specify the importing file or an exact version such as `rand@0.9.3`.
+- Uses public GitHub.com repositories in RAM. Git pins require a full commit.
+  For crates.io, Wit checks the downloaded archive against the locked SHA-256
+  and reads Cargo's repository and revision metadata in memory (8 MiB compressed,
+  32 MiB expanded). For npm v2/v3 lockfiles, the official registry's release
+  identity, tarball URL and integrity must agree before Wit uses `gitHead`.
+  Registry requests carry no GitHub credentials. No packages are installed or
+  executed. The commit is publisher-supplied evidence. Generated files in a
+  release can differ from the Git tree. Unsupported sources, dirty Cargo
+  checkouts and missing pins produce errors.
 
 ### search (alias: s)
 

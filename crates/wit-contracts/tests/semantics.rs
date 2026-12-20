@@ -399,3 +399,60 @@ fn directory_coverage_and_expansion_respect_both_boundaries() {
         }
     }
 }
+
+#[test]
+fn a_pin_requires_exactly_one_matching_row_and_clean_source_evidence() {
+    use wit_contracts::navigation::{dependency_pin, locked_row};
+    for len in 0..=6 {
+        for bits in 0..1usize << len {
+            let rows: Vec<_> = (0..len)
+                .map(|i| {
+                    if bits & (1 << i) != 0 {
+                        "0.9.3"
+                    } else {
+                        "0.8.6"
+                    }
+                })
+                .collect();
+            for requested in ["", "0.9.3", "0.8.6", "0.10.1"] {
+                let matching: Vec<_> = (0..len)
+                    .filter(|&i| requested.is_empty() || rows[i] == requested)
+                    .collect();
+                assert_eq!(
+                    locked_row(&rows, requested),
+                    match matching.as_slice() {
+                        [only] => Some(*only),
+                        _ => None,
+                    }
+                );
+            }
+        }
+    }
+    let rev = "ab".repeat(20);
+    let sha = rev.as_bytes();
+    assert!(dependency_pin(true, sha, rev.to_uppercase().as_bytes()));
+    assert!(!dependency_pin(false, sha, sha));
+    assert!(!dependency_pin(true, b"main", b"main"));
+    assert!(!dependency_pin(true, sha, "ac".repeat(20).as_bytes()));
+    assert!(!dependency_pin(true, sha, &sha[..39]));
+}
+
+#[test]
+fn a_registry_response_must_agree_on_every_release_field() {
+    use wit_contracts::navigation::release_matches;
+    let fields = ["demo", "1.2.3", "integrity"];
+    for name in ["demo", "other", ""] {
+        for version in ["1.2.3", "1.2.4", ""] {
+            for digest in ["integrity", "other", ""] {
+                assert_eq!(
+                    release_matches("demo", "1.2.3", "integrity", name, version, digest),
+                    [name, version, digest] == fields
+                );
+                assert_eq!(
+                    release_matches(name, version, digest, name, version, digest),
+                    ![name, version, digest].contains(&"")
+                );
+            }
+        }
+    }
+}

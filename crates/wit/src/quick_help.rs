@@ -7,6 +7,10 @@ const EXAMPLES: &[(&str, &str)] = &[
         "",
         "wit rg --backend memory -n 'def get' psf/requests src/requests",
     ),
+    (
+        "dep",
+        "wit dep crossterm openai/codex --from codex-rs/Cargo.lock -- rg -n enable_raw_mode src/terminal.rs",
+    ),
     ("search", "wit search -p ratatui -l Rust --limit 5"),
     ("branches", "wit branches --backend memory pallets/flask"),
     ("cache", "wit cache --ref main ratatui/ratatui"),

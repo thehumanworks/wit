@@ -83,6 +83,7 @@ This is a Cargo workspace with several crates:
 | Subcommand | Alias | Description | Key Flags |
 |------------|-------|-------------|-----------|
 | `session` | | Reuse a pinned in-memory snapshot across stdin commands | `--ref`, `--scope` |
+| `dep` | | Follow a Cargo or npm dependency to its GitHub commit | `--ref`, `--from`, `-- COMMAND` |
 | `search`   | `s`   | Repo discovery via the GitHub REST repository search API | `-p`, `-q`, `-l`, `-n` |
 | `branches` |       | List remote branches with default-branch comparison metadata | `-r` / `--repo`, `--backend` |
 | `cache`    | `c`   | Refill the disk cache (cloud pack, else GitHub clone) or pin a memory snapshot | `-r` / `--repo`, `--ref` (alias `--branch`), `--backend` |
@@ -97,7 +98,7 @@ This is a Cargo workspace with several crates:
 | `skill`    |       | Print or install the bundled agent skill | `load`, `install --path` |
 | `mcp`      |       | Start the MCP server (direct by default; Code Mode experimental) | `--transport stdio`, `--mode` |
 
-Top-level: `wit --version` / `-V` prints the `crates/wit` crate version. Repo-reading commands and `cache` take `--ref REF` (branch, tag, or full commit SHA; default branch when absent; `--branch` is an alias): branches use the stale-while-revalidate branch cache, tags and commits an immutable per-commit cache (`gitops::ops::cache_github_ref`), and every disk read prints `snapshot: backend=disk ... commit=SHA cache=branch|pinned` on stderr (`tests/ref_cli_integration.rs`). `session` always uses memory. Other repo commands take `--backend disk|memory` (default disk, or `WIT_SNAPSHOT_BACKEND`); disk reads try the local cache, then the shared cloud pack cache (`WIT_CACHE_URL`, on in release builds, off in debug builds), then a GitHub clone. `wit cache --help` states this (the root `wit --help` is a short agent quickstart), `formal/Wit/CacheSource.lean` proves the claims against the code, and `crates/wit/tests/cli_help.rs` checks this table, the README command table, and per-command help snapshots against the binary.
+Top-level: `wit --version` / `-V` prints the `crates/wit` crate version. Repo-reading commands and `cache` take `--ref REF` (branch, tag, or full commit SHA; default branch when absent; `--branch` is an alias): branches use the stale-while-revalidate branch cache, tags and commits an immutable per-commit cache (`gitops::ops::cache_github_ref`), and every disk read prints `snapshot: backend=disk ... commit=SHA cache=branch|pinned` on stderr (`tests/ref_cli_integration.rs`). `session` always uses memory. `dep` also reads public repositories in memory. `src/dependency.rs` resolves lockfile evidence for the CLI and `wit_open`. Keep registry requests anonymous, check the locked integrity and verify the exact GitHub commit before publishing a snapshot. Other repo commands take `--backend disk|memory` (default disk, or `WIT_SNAPSHOT_BACKEND`); disk reads try the local cache, then the shared cloud pack cache (`WIT_CACHE_URL`, on in release builds, off in debug builds), then a GitHub clone. `wit cache --help` states this (the root `wit --help` is a short agent quickstart), `formal/Wit/CacheSource.lean` proves the claims against the code, and `crates/wit/tests/cli_help.rs` checks this table, the README command table, and per-command help snapshots against the binary.
 
 ## Build, Test, and Development Commands
 

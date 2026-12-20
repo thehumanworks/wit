@@ -13,6 +13,10 @@ pub(super) type Snapshot = Arc<MemorySnapshot<ReqwestGitHubClient>>;
 pub(super) enum Memory {
     Once,
     Pinned(Arc<MemoryPin<ReqwestGitHubClient>>),
+    Dependency {
+        backend: MemoryBackend<ReqwestGitHubClient>,
+        locked: Box<wit::dependency::LockedDependency>,
+    },
 }
 
 impl Memory {
@@ -21,20 +25,41 @@ impl Memory {
         repo: &str,
         reference: Option<&str>,
     ) -> Result<Option<&Arc<MemoryPin<ReqwestGitHubClient>>>> {
-        if let Self::Pinned(snapshot) = self {
-            let pin = snapshot.provenance();
-            ensure!(
-                wit_contracts::navigation::session_read(
-                    repo,
-                    &pin.repo,
-                    reference.unwrap_or_default().as_bytes(),
-                    pin.commit_sha.as_bytes(),
-                ),
-                "command does not match the session repository and commit"
-            );
-            return Ok(Some(snapshot));
+        let (bound, commit, pin) = match self {
+            Self::Once => return Ok(None),
+            Self::Pinned(pin) => {
+                let p = pin.provenance();
+                (&p.repo, &p.commit_sha, Some(pin))
+            }
+            Self::Dependency { locked, .. } => (&locked.repo, &locked.revision, None),
+        };
+        ensure!(
+            wit_contracts::navigation::session_read(
+                repo,
+                bound,
+                reference.unwrap_or_default().as_bytes(),
+                commit.as_bytes(),
+            ),
+            "command does not match the session repository and commit"
+        );
+        Ok(pin)
+    }
+
+    fn backend(&self) -> Result<MemoryBackend<ReqwestGitHubClient>> {
+        match self {
+            Self::Dependency { backend, .. } => Ok(backend.clone()),
+            _ => Ok(MemoryBackend::from_env()?),
         }
-        Ok(None)
+    }
+
+    fn verify(&self, provenance: &wit_snapshot::SnapshotProvenance) -> Result<()> {
+        if let Self::Dependency { locked, .. } = self {
+            locked.verify(provenance)?;
+            eprintln!("{} -> {}@{}", locked.evidence, locked.repo, locked.revision);
+        } else {
+            super::print_memory_provenance(provenance);
+        }
+        Ok(())
     }
 
     pub(super) async fn browser(
@@ -46,10 +71,8 @@ impl Memory {
         if let Some(pin) = self.bound(repo, reference)? {
             return Ok(pin.clone());
         }
-        let pin = MemoryBackend::from_env()?
-            .pin_at(repo, reference, path)
-            .await?;
-        super::print_memory_provenance(pin.provenance());
+        let pin = self.backend()?.pin_at(repo, reference, path).await?;
+        self.verify(pin.provenance())?;
         Ok(Arc::new(pin))
     }
 
@@ -63,13 +86,13 @@ impl Memory {
         if let Some(pin) = self.bound(repo, reference)? {
             return Ok(pin.index(paths).await?);
         }
-        let backend = MemoryBackend::from_env()?;
+        let backend = self.backend()?;
         let snapshot = if index_only {
             backend.open_index(repo, reference, paths).await?
         } else {
             backend.open_paths(repo, reference, paths).await?
         };
-        super::print_memory_provenance(snapshot.provenance());
+        self.verify(snapshot.provenance())?;
         Ok(Arc::new(snapshot))
     }
 }
@@ -172,7 +195,7 @@ async fn run_commands(
 
 /// Only accept the read-only shell vocabulary. This parses quotes but never
 /// expands variables, invokes a shell or evaluates command substitutions.
-fn parse(
+pub(super) fn parse(
     mut words: Vec<String>,
     repo: &str,
     commit: &str,
@@ -230,6 +253,7 @@ mod tests {
     fn lines_cannot_switch_backend_repo_or_pin() {
         for line in [
             "session other/repo",
+            "dep other other/repo",
             "cache owner/repo",
             "search foo",
             "skill install",

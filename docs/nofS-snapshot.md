@@ -13,10 +13,18 @@ This slice adds a second backend:
 | Backend | Mechanism | Disk cache writes | Surfaces |
 |---------|-----------|-------------------|----------|
 | `disk` (default) | existing bare-repo cache | yes | all CLI reads; MCP open/list/read/search/context |
-| `memory` | GitHub REST trees/blobs and native CLI GraphQL batches into RAM | **none** | CLI `tree`/`ls`/`cat`/`rg`/`ast`/`sed`/`head`/`tail`; `cache` pin/prefetch; `branches` via API; MCP `wit_open`/`wit_list`/`wit_read`/`wit_search_code`/`wit_context` |
+| `memory` | GitHub REST and native GraphQL batches in RAM | **none** | CLI `tree`/`ls`/`cat`/`rg`/`ast`/`sed`/`head`/`tail`; `cache` pin/prefetch; `branches` via API; MCP `wit_open`/`wit_list`/`wit_read`/`wit_search_code`/`wit_context` |
 
 Shared contract: `wit_snapshot::{SnapshotBackend, RepoSnapshot}` with provenance
 (`repo`, resolved ref, `commit_sha`, `tree_sha`, backend label, cache state).
+
+## Pinned browsing
+
+The native `ls` command, unscoped sessions and MCP can resolve a public
+commit before building an index. A one-level listing uses the requested
+directory, following parent tree IDs over REST when needed. Listings share
+bounded directory and blob caches. A recursive search uses a separate
+index for its scope and fails if GitHub truncates that tree.
 
 ## Scoped native CLI reads
 
@@ -32,8 +40,7 @@ batches of up to 32 files. A missing, truncated or mismatched batch item
 is fetched by its pinned blob ID over REST. The REST fallback runs at most
 four concurrent reads in deterministic path order. A failed read such as a
 rate limit aborts the search. Binary and oversized files are skipped.
-Anonymous and enterprise clients, WASM and MCP retain the REST snapshot
-contract. A CLI `cache` invocation prints a commit pin for subsequent
+Anonymous and enterprise clients use REST. WASM retains the recursive open. A CLI `cache` invocation prints a commit pin for subsequent
 `--ref` calls. Nothing persists between memory-mode CLI processes.
 
 See [agent navigation benchmarks](../benchmarks/navigation/README.md).
@@ -54,12 +61,14 @@ The memory backend is the honest no-FS path for repo reads; it does not replace 
 
 Set `WIT_SNAPSHOT_BACKEND=memory` before starting `wit mcp` (or `wit-mcp`). Then:
 
-- `wit_open` loads via `MemoryBackend` (GitHub REST trees/blobs into RAM)
+- `wit_open` resolves the commit with `MemoryBackend`. Optional `dependency` and `from` inputs open the upstream commit and return the lockfile evidence.
 - `wit_list` / `wit_read` / `wit_search_code` / `wit_context` serve that in-memory snapshot
 - `cache.state` in the open response is **`memory`** (Architect lock)
 - No `PathBuf` / `TempDir` / `gix` / git CLI / `fs2` / `WIT_CACHE_DIR` on that path
 
-MCP request/response types are unchanged. Disk remains the default.
+Disk remains the default for ordinary opens. `wit dep` and dependency
+opens always use public repositories in memory. Official registry requests
+are anonymous. See [supported sources and bounds](../README.md#dep).
 
 ```bash
 WIT_SNAPSHOT_BACKEND=memory wit mcp --transport stdio --mode direct

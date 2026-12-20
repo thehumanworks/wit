@@ -1,0 +1,22 @@
+Follow a Cargo or npm dependency to its GitHub commit
+
+Usage: wit dep [OPTIONS] <IMPORT> [OWNER/REPO] [-- <COMMAND>...]
+
+Arguments:
+  <IMPORT>      Package name or import path. Append @VERSION to pick an exact version
+  [OWNER/REPO]  Public GitHub repository that uses the dependency
+  [COMMAND]...  Run one session read against the pinned dependency, using repository-relative paths
+
+Options:
+      --hostname <HOSTNAME>  GitHub host (overrides GH_HOST and GITHUB_HOST)
+  -r, --repo <REPO>          Alternative to the positional repository
+      --ignore <PATH|GLOB>   Exclude paths or globs (repeatable)
+      --ref <REFERENCE>      Branch, tag or commit of the consuming repository [aliases: --branch]
+      --from <PATH>          Importing file, manifest, directory, Cargo.lock or package-lock.json
+  -h, --help                 Print help
+
+Reads public repositories in memory. Checks crates.io archives and npm release metadata against the lockfile. Prints owner/repo@SHA on stdout and lockfile evidence on stderr. With -- COMMAND, stdout contains only that read.
+
+Examples:
+  wit dep crossterm openai/codex --from codex-rs/Cargo.lock
+  wit dep rand openai/codex --from codex-rs/tui/src/tui.rs -- ls

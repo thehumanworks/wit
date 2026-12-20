@@ -298,6 +298,41 @@ WIT_BEFORE="$work/before" WIT_AFTER="$work/build/debug/wit" \
 cargo test --locked -p wit --bin wit scoped_commands_read_one_tree
 ```
 
+## Locked source and large repositories on 20 December 2026
+
+The [live replay](pins.cjs) asks for the definition of `enable_raw_mode`
+in the [Crossterm fork pinned by Codex](https://github.com/openai/codex/blob/ad29dc197acc3e38c27f01969b6826214825e188/codex-rs/Cargo.lock#L6704).
+It checks the source at [lines 122–124](https://github.com/openai-oss-forks/crossterm/blob/dba8a0c326f197ff20ad2653cbecd736eb8374d0/src/terminal.rs#L122-L124).
+Each approach starts with the consumer commit, lockfile path, package,
+symbol and source path. Both baselines get an exact pattern and enough
+context to finish without retries.
+
+| Approach | Commands | Output tokens | Tokens including commands |
+| --- | ---: | ---: | ---: |
+| Wit v0.1.81, `rg` then `ast` | 2 | 225 | 328 |
+| `gh api` piped to `rg` twice | 2 | 116 | 261 |
+| `wit dep` with `ast` | 1 | 111 | 170 |
+
+These are `o200k_base` counts for shell commands, stdout and stderr.
+The replay also checks that three locked versions of `rand` cause an
+ambiguity error, that selecting Codex's terminal package yields 0.9.3,
+and that the npm pin for Axios leads to `follow-redirects` at line 522.
+
+A second check compares all root names and directory markers with GitHub's
+nonrecursive trees at the same six commits. Wit v0.1.81 listed Kubernetes,
+VS Code and React correctly. Its recursive tree was truncated on Linux,
+LLVM and Rust. The new memory backend matched all six, including every
+one of the 42, 41 and 38 entries on the three previously failing roots.
+The replay checks that the disk cache stays empty.
+
+Run with Node, `js-tiktoken` and a signed-in GitHub CLI as above, plus
+`rg`. Supply the previous and current Wit executable paths.
+
+```bash
+WIT_BEFORE=/path/to/v0.1.81 WIT_AFTER=/path/to/wit \
+  NODE_PATH="$work/node_modules" node benchmarks/navigation/pins.cjs
+```
+
 ## What to pursue next
 
 Keep the small set of familiar commands. Prioritize scoped reads and compact

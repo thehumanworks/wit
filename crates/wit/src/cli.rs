@@ -1,4 +1,5 @@
 mod cat;
+mod dep;
 mod quick_help;
 mod session;
 use session::Memory;
@@ -87,6 +88,11 @@ enum Commands {
         after_help = "One command per line, with shell-style quoting. Omit the repository inside the session. Use rg, cat, head, tail, tree, ls, ast or read-only sed. No shell expansion or local scripts. EOF releases the index and cached files. A failed command stops the session.\n\nExample:\n  printf '%s\\n' 'rg Flask src/flask/app.py' 'head src/flask/app.py' | wit session pallets/flask"
     )]
     Session(session::Options),
+    #[command(
+        about = "Follow a Cargo or npm dependency to its GitHub commit",
+        after_help = "Reads public repositories in memory. Checks crates.io archives and npm release metadata against the lockfile. Prints owner/repo@SHA on stdout and lockfile evidence on stderr. With -- COMMAND, stdout contains only that read.\n\nExamples:\n  wit dep crossterm openai/codex --from codex-rs/Cargo.lock\n  wit dep rand openai/codex --from codex-rs/tui/src/tui.rs -- ls"
+    )]
+    Dep(dep::Options),
     #[command(
         name = "search",
         visible_alias = "s",
@@ -1864,13 +1870,18 @@ async fn async_main() -> anyhow::Result<()> {
     if let Commands::Session(options) = cli.command {
         return session::run(options, cli.ignore).await;
     }
+    if let Commands::Dep(options) = cli.command {
+        return dep::run(options, cli.ignore).await;
+    }
     execute(cli, argv, &Memory::Once).await
 }
 
 async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Result<()> {
     let ignore_patterns = cli.ignore;
     match cli.command {
-        Commands::Session(_) => anyhow::bail!("sessions cannot be nested"),
+        Commands::Session(_) | Commands::Dep(_) => {
+            anyhow::bail!("a pinned read cannot change repositories")
+        }
         Commands::Search {
             pattern,
             lang,
@@ -2873,8 +2884,8 @@ mod tests {
         assert_eq!(
             subcommands,
             vec![
-                "session", "search", "branches", "cache", "tree", "ls", "cat", "rg", "sed", "head",
-                "tail", "ast", "skill", "mcp"
+                "session", "dep", "search", "branches", "cache", "tree", "ls", "cat", "rg", "sed",
+                "head", "tail", "ast", "skill", "mcp"
             ]
         );
         assert_eq!(

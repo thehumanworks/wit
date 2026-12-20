@@ -322,8 +322,8 @@ impl Batch {
                     self.select(path, &content, &mut remaining)?;
                 }
             }
-            CliSnapshotBackend::Memory if matches!(memory, super::Memory::Pinned(_)) => {
-                let snapshot = memory.open(&self.repo, reference, &paths, true).await?;
+            CliSnapshotBackend::Memory if !matches!(memory, super::Memory::Once) => {
+                let snapshot = memory.open(&self.repo, reference, &paths, false).await?;
                 for group in paths.chunks(MAX_SCOPED_PATHS) {
                     let entries = group
                         .iter()

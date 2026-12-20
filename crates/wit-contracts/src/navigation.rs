@@ -27,6 +27,80 @@ pub fn descend(directory: bool, level: usize, depth: usize, seen: usize, limit: 
     directory && level < depth && seen < limit
 }
 
+pub open spec fn wanted(version: &str, request: &str) -> bool {
+    request@.len() == 0 || version@ == request@
+}
+
+pub open spec fn sole(versions: Seq<&str>, request: &str, i: int) -> bool {
+    &&& 0 <= i < versions.len()
+    &&& wanted(versions[i], request)
+    &&& forall|j: int| 0 <= j < versions.len() && wanted(#[trigger] versions[j], request) ==> j == i
+}
+
+/// Rows already match the consumer's package name and dependency edges.
+/// A version narrows that set. Two sources at the same version remain
+/// ambiguous. Never choose the first, newest or first supported source.
+pub fn locked_row(versions: &[&str], request: &str) -> (result: Option<usize>)
+    ensures match result {
+        Some(i) => sole(versions@, request, i as int),
+        None => forall|i: int| !sole(versions@, request, i),
+    },
+{
+    let mut found = versions.len();
+    let mut i = 0usize;
+    while i < versions.len()
+        invariant
+            i <= versions.len(),
+            found == versions.len() || (found < i && wanted(versions@[found as int], request)),
+            forall|j: int| 0 <= j < i && wanted(#[trigger] versions@[j], request) ==> j == found,
+        decreases versions.len() - i,
+    {
+        if request.is_empty() || versions[i] == request {
+            if found != versions.len() {
+                proof {
+                    assert forall|k: int| !sole(versions@, request, k) by {
+                        if sole(versions@, request, k) {
+                            assert(wanted(versions@[found as int], request));
+                            assert(wanted(versions@[i as int], request));
+                            assert(found == k && i == k);
+                        }
+                    }
+                }
+                return None;
+            }
+            found = i;
+        }
+        i += 1;
+    }
+    if found == versions.len() {
+        proof {
+            assert forall|k: int| !sole(versions@, request, k) by {
+                if sole(versions@, request, k) { assert(k == found); }
+            }
+        }
+        None
+    } else { Some(found) }
+}
+
+/// Release metadata must name the exact locked artifact. A missing
+/// integrity value is never a match, even when both sides omit it.
+pub fn release_matches(name: &str, version: &str, digest: &str, actual_name: &str,
+                       actual_version: &str, actual_digest: &str) -> (ok: bool)
+    ensures ok <==> name@.len() > 0 && version@.len() > 0 && digest@.len() > 0
+        && name@ == actual_name@ && version@ == actual_version@ && digest@ == actual_digest@,
+{
+    !name.is_empty() && !version.is_empty() && !digest.is_empty()
+        && name == actual_name && version == actual_version && digest == actual_digest
+}
+
+/// A clean source record and exact upstream revision are both necessary
+/// for attributing a dependency. A branch or short ID is insufficient.
+pub fn dependency_pin(clean: bool, locked: &[u8], actual: &[u8]) -> (ok: bool)
+    ensures ok <==> clean && crate::refs::same(locked@, actual@),
+{
+    clean && crate::refs::same_commit(locked, actual)
+}
+
 /// Show exactly the first example for this canonical command path.
 pub fn example(path: &str, entries: &[(&str, &str)]) -> (result: Option<usize>)
     ensures match result {

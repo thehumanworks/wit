@@ -24,7 +24,7 @@ clap.workspace = true
 colored.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 shell-words = "1.1.1"
 tokio.workspace = true
 gix = { version = "0.78.0", features = ["blocking-http-transport-reqwest", "blocking-network-client", "max-performance"] }
@@ -45,6 +45,10 @@ rmcp = { version = "2", features = ["server", "macros", "schemars", "transport-i
 schemars = "1"
 base64 = "0.22"
 sha2 = "0.10"
+toml_edit = "0.22.27"
+semver = "1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+tar = { version = "0.4.47", default-features = false }
 tempfile = "3.13.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "std"] }

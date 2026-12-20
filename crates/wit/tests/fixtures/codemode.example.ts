@@ -19,6 +19,17 @@ async function inspectRepository(): Promise<string> {
     freshness: "allow_stale",
   });
 
+  const dep = await codemode.wit.open({
+    repo: "openai/codex",
+    dependency: "crossterm",
+    from: "codex-rs/Cargo.lock",
+  });
+  if (dep.dependency) {
+    const line: number = dep.dependency.line;
+    void line;
+    await codemode.wit.list({ snapshot_id: dep.snapshot_id, depth: 1 });
+  }
+
   const listing = await codemode.wit.list({
     snapshot_id: opened.snapshot_id,
     path: "crates/wit/src",
