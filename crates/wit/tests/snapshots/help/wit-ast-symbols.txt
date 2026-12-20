@@ -13,9 +13,11 @@ Options:
       --refresh-cache          Refill the disk cache for the branch before reading (cloud pack, else GitHub clone); ignored with --backend memory
       --source                 Print matching definition lines with path:start-end headers (64 KiB total)
   -k, --kind <KIND>            Keep only these kind labels (fn, struct, class, method, ...); repeatable
+      --export <NAME>          Trace one exact Python export from a module to its definition (up to 12 files)
       --name <REGEX>           Keep only definitions whose name matches this regex
   -g, --glob <GLOB>            Glob pattern to filter files (e.g., "*.rs", "src/**")
       --lang <LANG>            Restrict to one language (rust, python, javascript, typescript, tsx, go, java, c)
+      --show-skipped           List skipped files and reasons on stderr alongside the coverage warning
       --max-files <MAX_FILES>  Maximum files to parse (default: 500) [default: 500]
       --json                   Emit JSON instead of plaintext
       --backend <disk|memory>  Snapshot backend: disk (default; local bare-repo cache filled from the shared cloud pack cache, else a GitHub clone) or memory (GitHub API into RAM, no disk writes). Overrides WIT_SNAPSHOT_BACKEND

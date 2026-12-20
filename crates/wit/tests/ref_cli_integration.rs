@@ -356,6 +356,10 @@ fn fixture() -> anyhow::Result<Fixture> {
 }
 
 fn fixture_with_text(text: &str) -> anyhow::Result<Fixture> {
+    fixture_with_files(text, &[])
+}
+
+fn fixture_with_files(text: &str, files: &[(&str, &str)]) -> anyhow::Result<Fixture> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let worktree = root.join("worktree");
@@ -386,6 +390,9 @@ fn fixture_with_text(text: &str) -> anyhow::Result<Fixture> {
     std::fs::write(worktree.join("NEW_IN_2"), "later\n")?;
     std::fs::create_dir_all(worktree.join("src"))?;
     std::fs::write(worktree.join("src/lines.txt"), text)?;
+    for (path, body) in files {
+        std::fs::write(worktree.join(path), body)?;
+    }
     commit_all(&worktree, "v2")?;
     let main_sha = git_stdout(&["rev-parse", "HEAD"], &worktree)?;
 
@@ -667,5 +674,83 @@ fn rg_caps_hits_but_keeps_disjoint_context_and_trailing_whitespace() -> anyhow::
             "{args:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn search_evidence_and_coverage_are_separate_from_match_output() -> anyhow::Result<()> {
+    let fx = fixture_with_files(
+        "",
+        &[
+            (
+                "src/command.go",
+                "package cmd\nfunc (c *Command) suggest() string {\n    if c.disabled { return \"\" }\n    return \"Did you mean this?\"\n}\nfunc other() {}\n",
+            ),
+            (
+                "src/__init__.py",
+                "from .helpers import redirect as redirect\n",
+            ),
+            (
+                "src/helpers.py",
+                "class App:\n    def redirect(self): pass\n\ndef redirect():\n    return 1\n",
+            ),
+            ("src/bin.rs", "\0"),
+        ],
+    )?;
+    let context = run_wit(
+        &fx,
+        &[
+            "rg",
+            "-W",
+            "Did you mean this",
+            "owner/repo",
+            "src/command.go",
+        ],
+    )?;
+    let output = stdout(&context);
+    assert!(output.contains("src/command.go:2-5 suggest"), "{output}");
+    assert!(output.contains("if c.disabled") && output.contains("src/command.go:4:"));
+    assert!(!output.contains("other"));
+    let quiet = run_wit(&fx, &["rg", "absent", "owner/repo", "src"])?;
+    assert!(stdout(&quiet).is_empty());
+    let warning = String::from_utf8_lossy(&quiet.stderr);
+    assert!(
+        warning.contains("incomplete search") && !warning.contains("bin.rs"),
+        "{warning}"
+    );
+    let detail = run_wit(
+        &fx,
+        &["rg", "--show-skipped", "absent", "owner/repo", "src"],
+    )?;
+    assert!(String::from_utf8_lossy(&detail.stderr).contains("src/bin.rs"));
+    let filtered = run_wit(
+        &fx,
+        &[
+            "rg",
+            "--ignore",
+            "src/bin.rs",
+            "absent",
+            "owner/repo",
+            "src",
+        ],
+    )?;
+    assert!(!String::from_utf8_lossy(&filtered.stderr).contains("incomplete"));
+    let export = run_wit(
+        &fx,
+        &[
+            "ast",
+            "symbols",
+            "--export",
+            "redirect",
+            "--json",
+            "owner/repo",
+            "src/__init__.py",
+        ],
+    )?;
+    let sites: serde_json::Value = serde_json::from_slice(&export.stdout)?;
+    assert_eq!(sites[0]["path"], "src/__init__.py");
+    assert_eq!(sites[1]["path"], "src/helpers.py");
+    assert_eq!(sites[1]["start_line"], 4);
+    assert_provenance(&export, "refs/heads/main", &fx.main_sha, "branch");
     Ok(())
 }

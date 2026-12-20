@@ -28,11 +28,11 @@
     "signature": "list({ snapshot_id, path?, depth?, format?: 'structured' | 'paths', cursor?, max_items?, max_bytes? })"
   },
   {
-    "description": "Search one immutable snapshot with regex queries; narrow results with path_prefix, glob/globs, and exclude filters",
+    "description": "Search regexes, first hit per term before repeats. Check coverage before concluding absence. Narrow with path_prefix, glob/globs or exclude.",
     "example": "await codemode.wit.searchCode({ snapshot_id, queries: ['pub struct'], path_prefix: 'src', exclude: ['**/tests/**'] })",
     "name": "searchCode",
     "operation": "wit_search_code",
-    "signature": "searchCode({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, context_lines?, cursor?, max_results?, max_bytes? })"
+    "signature": "searchCode({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, context_lines?, function_context?, show_skipped?, cursor?, max_results?, max_bytes? })"
   },
   {
     "description": "Read a one-based inclusive line range of one file",
@@ -42,17 +42,17 @@
     "signature": "read({ snapshot_id, path, start_line?, end_line?, format?: 'text' | 'lines' | 'structured', cursor?, max_lines?, max_bytes? })"
   },
   {
-    "description": "Structural search on a snapshot via tree-sitter: mode 'symbols' (default) indexes definitions with exact line ranges, nesting, and signatures for rust/python/javascript/typescript/tsx/go/java/c; mode 'query' runs a raw tree-sitter query with a required language",
+    "description": "Structural search on a snapshot via tree-sitter: mode 'symbols' (default) returns definitions with exact ranges or traces a Python export. Mode 'query' runs a raw query.",
     "example": "await codemode.wit.ast({ snapshot_id, path: 'src', kinds: ['fn'], name: '^render$' })",
     "name": "ast",
     "operation": "wit_ast",
-    "signature": "ast({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, query?, kinds?, name?, globs?, exclude?, max_files?, cursor?, max_items?, max_bytes? })"
+    "signature": "ast({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, query?, kinds?, name?, export?, globs?, exclude?, max_files?, show_skipped?, cursor?, max_items?, max_bytes? })"
   },
   {
     "description": "Gather deterministic ranked multi-file evidence from a snapshot; use when one answer needs several bounded supporting snippets",
     "example": "await codemode.wit.context({ snapshot_id, queries: ['backend'], max_results: 10 })",
     "name": "context",
     "operation": "wit_context",
-    "signature": "context({ snapshot_id, queries, globs?, context_lines?, cursor?, max_results?, max_bytes? })"
+    "signature": "context({ snapshot_id, queries, globs?, context_lines?, show_skipped?, cursor?, max_results?, max_bytes? })"
   }
 ]

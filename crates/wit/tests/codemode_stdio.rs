@@ -178,7 +178,7 @@ async fn shipped_code_mode_compacts_reads_and_lists_and_filters_search_paths() -
           snapshot_id: opened.snapshot_id, path: "src", depth: 1, format: "paths"
         });
         const prefixed = await codemode.wit.searchCode({
-          snapshot_id: opened.snapshot_id, queries: ["pub fn"], path_prefix: "src"
+          snapshot_id: opened.snapshot_id, queries: ["pub fn"], path_prefix: "src", function_context: true
         });
         const excluded = await codemode.wit.searchCode({
           snapshot_id: opened.snapshot_id, queries: ["alpha"], exclude: ["README.md"]
@@ -213,6 +213,8 @@ async fn shipped_code_mode_compacts_reads_and_lists_and_filters_search_paths() -
     assert_eq!(result["listed"]["paths"], json!(["src/lib.rs"]));
     assert!(result["listed"].get("items").is_none());
     assert_eq!(result["prefixed"]["items"][0]["path"], "src/lib.rs");
+    assert_eq!(result["prefixed"]["items"][0]["function"]["name"], "demo");
+    assert_eq!(result["prefixed"]["coverage"]["complete"], true);
     assert!(result["excluded"]["items"].as_array().unwrap().is_empty());
     assert_eq!(result["globbed"]["items"][0]["path"], "README.md");
     assert!(result["nearLimit"]["budget"]["remaining_bytes"].is_number());

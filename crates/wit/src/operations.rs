@@ -1,4 +1,6 @@
+mod scan;
 use crate::ast::{self, AstCapture, AstLanguage, AstSymbol, SymbolFilter};
+use crate::coverage::{Coverage, ScanReport, SkipReason};
 use crate::{
     gitops::ops::{CacheAcquisitionMode, CacheBranchSelection, cache_github_repo_with_context},
     operation_context::command_output,
@@ -8,6 +10,7 @@ use crate::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::Regex;
+use scan::SearchWindow;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -724,13 +727,22 @@ async fn scannable_blob(
     memory: &MemorySnapshot<ReqwestGitHubClient>,
     sha: &str,
     max_bytes: u64,
+    path: &str,
+    report: &mut ScanReport,
 ) -> Result<Option<String>, String> {
     match context
         .wait(memory.blob_text_by_sha(sha, max_bytes))
         .await?
     {
         Ok(text) => Ok(Some(text)),
-        Err(SnapshotError::BinaryFile(_) | SnapshotError::OversizedBlob(_)) => Ok(None),
+        Err(SnapshotError::BinaryFile(_)) => {
+            report.skip(path, SkipReason::Binary);
+            Ok(None)
+        }
+        Err(SnapshotError::OversizedBlob(_)) => {
+            report.skip(path, SkipReason::Oversized);
+            Ok(None)
+        }
         Err(err) => Err(snapshot_error(err)),
     }
 }
@@ -777,9 +789,16 @@ async fn list_memory_snapshot_window(
             EntryKind::File => "file",
         };
         let lines = if include_metadata && entry.kind == EntryKind::File && !entry.sha.is_empty() {
-            scannable_blob(context, memory, &entry.sha, 4 * 1024 * 1024)
-                .await?
-                .map(|text| text.lines().count())
+            scannable_blob(
+                context,
+                memory,
+                &entry.sha,
+                4 * 1024 * 1024,
+                &entry.path,
+                &mut ScanReport::default(),
+            )
+            .await?
+            .map(|text| text.lines().count())
         } else {
             None
         };
@@ -957,170 +976,6 @@ struct SearchPathFilters {
     excludes: Option<GlobSet>,
 }
 
-fn search_snapshot_window(
-    context: &OperationContext,
-    snapshot: &SnapshotHandle,
-    queries: &[(String, Regex)],
-    filters: &SearchPathFilters,
-    context_lines: usize,
-    offset: usize,
-    limit: usize,
-) -> Result<Vec<SearchItem>, String> {
-    let mut seen = 0usize;
-    let mut items = Vec::with_capacity(limit.min(MAX_CONTEXT_CANDIDATES));
-    let mut blobs = BlobBatch::open(snapshot)?;
-    walk_tree(context, snapshot, |entry| {
-        if entry.kind != "blob"
-            || !path_has_prefix(&entry.path, &filters.prefix)
-            || filters
-                .includes
-                .as_ref()
-                .is_some_and(|set| !set.is_match(&entry.path))
-            || filters
-                .excludes
-                .as_ref()
-                .is_some_and(|set| set.is_match(&entry.path))
-        {
-            return Ok(true);
-        }
-        let Some(size) = entry.size else {
-            return Ok(true);
-        };
-        if size > 4 * 1024 * 1024 {
-            return Ok(true);
-        }
-        let Some(text) = blobs.text(context, &entry.oid, 4 * 1024 * 1024)? else {
-            return Ok(true);
-        };
-        let lines = text.lines().collect::<Vec<_>>();
-        for (line_index, line) in lines.iter().enumerate() {
-            for (query, regex) in queries {
-                if !regex.is_match(line) {
-                    continue;
-                }
-                if seen < offset {
-                    seen += 1;
-                    continue;
-                }
-                if items.len() >= limit {
-                    return Ok(false);
-                }
-                let match_line = line_index + 1;
-                let (start, end_line) = wit_contracts::lines::around(
-                    lines.len(),
-                    line_index,
-                    context_lines,
-                    context_lines,
-                );
-                let start_line = start + 1;
-                let source_lines = (start_line..=end_line)
-                    .map(|line_number| SourceLine {
-                        line_number,
-                        text: lines[line_number - 1].to_string(),
-                    })
-                    .collect();
-                items.push(SearchItem {
-                    snapshot_id: snapshot.snapshot_id().to_string(),
-                    repo: snapshot.repo().to_string(),
-                    commit_sha: snapshot.commit_sha().to_string(),
-                    path: entry.path.clone(),
-                    blob_sha: entry.oid.clone(),
-                    query: query.clone(),
-                    match_line,
-                    start_line,
-                    end_line,
-                    lines: source_lines,
-                });
-                seen += 1;
-            }
-        }
-        Ok(true)
-    })?;
-    Ok(items)
-}
-
-async fn search_memory_snapshot_window(
-    context: &OperationContext,
-    snapshot: &SnapshotHandle,
-    queries: &[(String, Regex)],
-    filters: &SearchPathFilters,
-    context_lines: usize,
-    offset: usize,
-    limit: usize,
-) -> Result<Vec<SearchItem>, String> {
-    let memory = snapshot
-        .memory()
-        .ok_or_else(|| "search_memory_snapshot_window requires a memory snapshot".to_string())?;
-    let mut seen = 0usize;
-    let mut items = Vec::with_capacity(limit.min(MAX_CONTEXT_CANDIDATES));
-    let max_blob = 4 * 1024 * 1024u64;
-    for entry in memory.walk_entries() {
-        context.check()?;
-        if entry.kind != wit_snapshot::EntryKind::File
-            || !path_has_prefix(&entry.path, &filters.prefix)
-            || filters
-                .includes
-                .as_ref()
-                .is_some_and(|set| !set.is_match(&entry.path))
-            || filters
-                .excludes
-                .as_ref()
-                .is_some_and(|set| set.is_match(&entry.path))
-        {
-            continue;
-        }
-        if entry.size.is_some_and(|size| size > max_blob) {
-            continue;
-        }
-        let Some(text) = scannable_blob(context, memory, &entry.sha, max_blob).await? else {
-            continue;
-        };
-        let lines = text.lines().collect::<Vec<_>>();
-        for (line_index, line) in lines.iter().enumerate() {
-            for (query, regex) in queries {
-                if !regex.is_match(line) {
-                    continue;
-                }
-                if seen < offset {
-                    seen += 1;
-                    continue;
-                }
-                if items.len() >= limit {
-                    return Ok(items);
-                }
-                let match_line = line_index + 1;
-                let (start, end_line) = wit_contracts::lines::around(
-                    lines.len(),
-                    line_index,
-                    context_lines,
-                    context_lines,
-                );
-                let start_line = start + 1;
-                let source_lines = (start_line..=end_line)
-                    .map(|line_number| SourceLine {
-                        line_number,
-                        text: lines[line_number - 1].to_string(),
-                    })
-                    .collect();
-                items.push(SearchItem {
-                    snapshot_id: snapshot.snapshot_id().to_string(),
-                    repo: snapshot.repo().to_string(),
-                    commit_sha: snapshot.commit_sha().to_string(),
-                    path: entry.path.clone(),
-                    blob_sha: entry.sha.clone(),
-                    query: query.clone(),
-                    match_line,
-                    start_line,
-                    end_line,
-                    lines: source_lines,
-                });
-                seen += 1;
-            }
-        }
-    }
-    Ok(items)
-}
-
 fn read_snapshot_window(
     context: &OperationContext,
     snapshot: &SnapshotHandle,
@@ -1205,13 +1060,14 @@ impl BlobBatch {
         })
     }
 
-    /// `Ok(None)` skips a missing, oversized, binary, or non-UTF-8 object; `Err` means the
-    /// operation was cancelled or the batch process failed.
+    /// Only oversized and non-text blobs are skippable. A missing object is an error.
     fn text(
         &mut self,
         context: &OperationContext,
         oid: &str,
         max_bytes: usize,
+        path: &str,
+        report: &mut ScanReport,
     ) -> Result<Option<String>, String> {
         use std::io::{BufRead, Read, Write};
         context.check()?;
@@ -1223,7 +1079,7 @@ impl BlobBatch {
         let fields = header.split_whitespace().collect::<Vec<_>>();
         let [_, kind, size] = fields.as_slice() else {
             if header.trim_end().ends_with(" missing") {
-                return Ok(None);
+                return Err(format!("missing snapshot blob for {path}"));
             }
             return Err("git cat-file --batch returned an unexpected header".to_string());
         };
@@ -1231,13 +1087,28 @@ impl BlobBatch {
             .parse::<usize>()
             .map_err(|_| "git cat-file returned an invalid blob size".to_string())?;
         // Always consume the object and its trailing newline so the stream stays in step.
+        if *kind != "blob" {
+            return Err(format!("expected a snapshot blob for {path}"));
+        }
+        if size > max_bytes {
+            let mut body = (&mut self.stdout).take(size as u64 + 1);
+            std::io::copy(&mut body, &mut std::io::sink()).map_err(failed)?;
+            if body.limit() != 0 {
+                return Err("git cat-file returned a truncated blob".into());
+            }
+            report.skip(path, SkipReason::Oversized);
+            return Ok(None);
+        }
         let mut bytes = vec![0; size + 1];
         self.stdout.read_exact(&mut bytes).map_err(failed)?;
         bytes.truncate(size);
-        if *kind != "blob" || size > max_bytes || bytes.contains(&0) {
-            return Ok(None);
+        let text = String::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'));
+        if text.is_none() {
+            report.skip(path, SkipReason::Binary);
         }
-        Ok(String::from_utf8(bytes).ok())
+        Ok(text)
     }
 }
 
@@ -1400,6 +1271,58 @@ fn rank_context(mut matches: Vec<SearchItem>, queries: &[String]) -> Vec<Context
     merged
 }
 
+async fn export_items(
+    context: &OperationContext,
+    snapshot: &SnapshotHandle,
+    entry: &str,
+    public: &str,
+    max_files: usize,
+    excludes: Option<&GlobSet>,
+) -> Result<Vec<AstItem>, String> {
+    let mut files = BTreeMap::new();
+    walk_tree(context, snapshot, |entry| {
+        if entry.kind == "blob" && entry.path.ends_with(".py") {
+            files.insert(entry.path.clone(), entry.oid.clone());
+        }
+        Ok(true)
+    })?;
+    let files = &files;
+    let sites = ast::trace_export(
+        entry,
+        public,
+        max_files,
+        |p| files.contains_key(p),
+        |p| excludes.is_none_or(|set| !set.is_match(p)),
+        |path| async move {
+            context.check()?;
+            let oid = &files[&path];
+            if let Some(memory) = snapshot.memory() {
+                context
+                    .wait(memory.blob_text_by_sha(oid, ast::MAX_AST_SOURCE_BYTES as u64))
+                    .await?
+                    .map_err(snapshot_error)
+            } else {
+                blob_text(context, snapshot, oid, ast::MAX_AST_SOURCE_BYTES)
+            }
+        },
+    )
+    .await?;
+    Ok(sites
+        .into_iter()
+        .map(|site| {
+            let mut item = ast_item_from_symbol(
+                snapshot,
+                &site.path,
+                &files[&site.path],
+                AstLanguage::Python,
+                site.symbol,
+            );
+            item.unresolved = site.unresolved;
+            item
+        })
+        .collect())
+}
+
 fn ast_item_from_symbol(
     snapshot: &SnapshotHandle,
     path: &str,
@@ -1423,6 +1346,7 @@ fn ast_item_from_symbol(
         parent: symbol.parent,
         depth: symbol.depth,
         signature: symbol.signature,
+        unresolved: None,
         capture: None,
         pattern_index: None,
         match_index: None,
@@ -1452,6 +1376,7 @@ fn ast_item_from_capture(
         parent: None,
         depth: 0,
         signature: capture.text,
+        unresolved: None,
         capture: Some(capture.capture),
         pattern_index: Some(capture.pattern_index),
         match_index: Some(capture.match_index),
@@ -1470,6 +1395,17 @@ fn render_ast_items(items: &[AstItem]) -> String {
                 capture,
                 item.kind,
                 item.name
+            ),
+            None if item.unresolved.is_some() || item.kind == "export" => format!(
+                "{}:{}-{}: {}{}",
+                item.path,
+                item.start_line,
+                item.end_line,
+                item.signature,
+                item.unresolved
+                    .as_ref()
+                    .map(|reason| format!(" (unresolved: {reason})"))
+                    .unwrap_or_default()
             ),
             None => format!(
                 "{}:{}-{}: {}{} {}",
@@ -1495,8 +1431,23 @@ fn render_search_items(items: &[SearchItem]) -> String {
                 .map(|line| format!("{}: {}", line.line_number, line.text))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let label = item
+                .function
+                .as_ref()
+                .map(|function| {
+                    let cut = if function.truncated {
+                        " (truncated)"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        " {} lines {}-{}{cut}",
+                        function.name, function.start_line, function.end_line
+                    )
+                })
+                .unwrap_or_default();
             format!(
-                "{}:{} [{}]\n{}",
+                "{}:{} [{}]{label}\n{}",
                 item.path, item.match_line, item.query, lines
             )
         })
@@ -1603,7 +1554,7 @@ fn paginate_window<T, F>(
     snapshot_id: Option<&str>,
     fingerprint: &str,
     offset: usize,
-    mut window: Vec<T>,
+    window: Vec<T>,
     max_items: usize,
     max_bytes: usize,
     include_rendered_text: bool,
@@ -1613,8 +1564,54 @@ where
     T: Clone + Serialize,
     F: Fn(&[T]) -> String,
 {
+    paginate_scan(
+        tool,
+        snapshot_id,
+        fingerprint,
+        offset,
+        window,
+        max_items,
+        max_bytes,
+        include_rendered_text,
+        None,
+        |_| false,
+        render,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paginate_scan<T, F>(
+    tool: &str,
+    snapshot_id: Option<&str>,
+    fingerprint: &str,
+    offset: usize,
+    mut window: Vec<T>,
+    max_items: usize,
+    max_bytes: usize,
+    include_rendered_text: bool,
+    scan: Option<&ScanReport>,
+    narrow: fn(&mut T) -> bool,
+    render: F,
+) -> Result<Page<T>, String>
+where
+    T: Clone + Serialize,
+    F: Fn(&[T]) -> String,
+{
     let mut has_more = window.len() > max_items;
     window.truncate(max_items);
+    // Avoid repeatedly cloning a page already too large before framing.
+    let mut bytes = 0;
+    for (n, item) in window.iter().enumerate() {
+        bytes += serde_json::to_vec(item)
+            .map_err(|err| err.to_string())?
+            .len();
+        if bytes > max_bytes && n > 0 {
+            window.truncate(n);
+            has_more = true;
+            break;
+        }
+    }
+    let mut path_limit = usize::MAX;
     loop {
         let next_cursor = if has_more && !window.is_empty() {
             Some(encode_cursor(&CursorToken {
@@ -1633,6 +1630,14 @@ where
             api_version: "2".to_string(),
             returned_items: window.len(),
             items: window.clone(),
+            coverage: scan.map(|report| {
+                let mut coverage = report.coverage(has_more, offset.saturating_add(window.len()));
+                if coverage.skipped_paths.len() > path_limit {
+                    coverage.skipped_paths.truncate(path_limit);
+                    coverage.paths_truncated = true;
+                }
+                coverage
+            }),
             has_more,
             next_cursor,
             budget: BudgetInfo {
@@ -1643,19 +1648,25 @@ where
             },
             rendered_text,
         };
-        stabilize_serialized_size(&mut page)?;
+        // A digit boundary in remaining_bytes can cause a two-size cycle.
+        // An unrepresentable page must shrink just like an oversized one.
+        let size = stabilize_serialized_size(&mut page)?.unwrap_or(usize::MAX);
         use wit_contracts::mcp::Action;
-        match wit_contracts::mcp::page(
-            window.len(),
-            has_more,
-            page.budget.serialized_bytes,
-            max_bytes,
-        ) {
+        match wit_contracts::mcp::page(window.len(), has_more, size, max_bytes) {
             Action::Emit => return Ok(page),
             Action::Shrink => {
                 window.pop();
                 has_more = true;
             }
+            Action::Reject
+                if page
+                    .coverage
+                    .as_ref()
+                    .is_some_and(|c| !c.skipped_paths.is_empty()) =>
+            {
+                path_limit = page.coverage.unwrap().skipped_paths.len() - 1;
+            }
+            Action::Reject if window.len() == 1 && narrow(&mut window[0]) => {}
             Action::Reject if window.is_empty() && !has_more => {
                 return Err(format!(
                     "max_bytes {max_bytes} is too small for the {tool} response envelope"
@@ -1670,17 +1681,17 @@ where
     }
 }
 
-fn stabilize_serialized_size<T: Serialize>(page: &mut Page<T>) -> Result<(), String> {
+fn stabilize_serialized_size<T: Serialize>(page: &mut Page<T>) -> Result<Option<usize>, String> {
     for _ in 0..8 {
         let size = serde_json::to_vec(page)
             .map_err(|err| format!("failed to serialize MCP response: {err}"))?
             .len();
         if page.budget.serialized_bytes == size {
-            return Ok(());
+            return Ok(Some(size));
         }
         update_budget(&mut page.budget, size);
     }
-    Err("MCP response size metadata did not stabilize".to_string())
+    Ok(None)
 }
 
 fn stabilize_compact_size<T: Serialize>(
@@ -2639,6 +2650,7 @@ mod tests {
             blob_sha: "blob".to_string(),
             query: "Cache".to_string(),
             match_line: 2,
+            function: None,
             start_line: 1,
             end_line: 3,
             lines: vec![
@@ -2770,6 +2782,7 @@ impl SnapshotHandle {
         }
     }
 
+    #[cfg(test)]
     fn require_disk_path(&self) -> Result<&Path, String> {
         match self {
             Self::Disk { repo_path, .. } => Ok(repo_path),
@@ -2900,7 +2913,7 @@ pub struct ListArgs {
 pub struct SearchCodeArgs {
     /// owner/repo@ref (opens it), or the id wit_open returned.
     pub snapshot_id: String,
-    /// One or more Rust regular expressions. Results identify the matching query.
+    /// Rust regexes. First hit per term before repeats. coverage.query_status follows input order.
     pub queries: Vec<String>,
     /// Optional git-style glob filters such as **/*.rs.
     #[serde(default)]
@@ -2916,6 +2929,12 @@ pub struct SearchCodeArgs {
     pub context_lines: Option<usize>,
     /// Matches per page. Defaults to 20; pass next_cursor for more, or narrow with path_prefix or glob.
     pub max_results: Option<usize>,
+    /// Include skipped paths and reasons (up to 20, subject to max_bytes).
+    #[serde(default)]
+    pub show_skipped: bool,
+    /// Include the enclosing function or method (up to 60 lines), marking cuts.
+    #[serde(default)]
+    pub function_context: bool,
     pub cursor: Option<String>,
     pub max_bytes: Option<usize>,
     #[serde(default)]
@@ -2953,6 +2972,9 @@ pub struct ContextArgs {
     pub globs: Vec<String>,
     pub context_lines: Option<usize>,
     pub max_results: Option<usize>,
+    /// Include skipped paths and reasons (up to 20, subject to max_bytes).
+    #[serde(default)]
+    pub show_skipped: bool,
     pub cursor: Option<String>,
     pub max_bytes: Option<usize>,
     #[serde(default)]
@@ -2991,10 +3013,15 @@ pub struct AstArgs {
     /// symbols mode: keep only these kind labels (fn, struct, class, method, ...).
     #[serde(default)]
     pub kinds: Vec<String>,
+    /// Trace one exact Python export from a .py path to its definition (up to 12 files).
+    pub export: Option<String>,
     /// symbols mode: keep only names matching this regex.
     pub name: Option<String>,
     /// Maximum files parsed (default 200, max 1000).
     pub max_files: Option<usize>,
+    /// Include skipped paths and reasons (up to 20, subject to max_bytes).
+    #[serde(default)]
+    pub show_skipped: bool,
     pub cursor: Option<String>,
     pub max_items: Option<usize>,
     pub max_bytes: Option<usize>,
@@ -3024,6 +3051,9 @@ pub struct AstItem {
     pub depth: usize,
     /// symbols: first line of the definition.
     pub signature: String,
+    /// Why a static export could not be followed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved: Option<String>,
     /// query: capture name without @.
     pub capture: Option<String>,
     /// query: index of the matching pattern.
@@ -3154,6 +3184,8 @@ pub struct SearchItem {
     pub blob_sha: String,
     pub query: String,
     pub match_line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<ast::FunctionContext>,
     pub start_line: usize,
     pub end_line: usize,
     pub lines: Vec<SourceLine>,
@@ -3272,6 +3304,8 @@ pub struct Page<T> {
     pub returned_items: usize,
     pub has_more: bool,
     pub next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<Coverage>,
     pub budget: BudgetInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rendered_text: Option<String>,
@@ -3655,12 +3689,14 @@ impl WitOperations {
         let fingerprint = fingerprint(&json!({
             "snapshot_id": args.snapshot_id,
             "queries": args.queries,
+            "function_context": args.function_context,
             "globs": include_globs,
             "path_prefix": path_prefix,
             "exclude": args.exclude,
             "context_lines": context_lines,
             "max_results": max_results,
             "include_rendered_text": args.include_rendered_text,
+            "show_skipped": args.show_skipped,
         }))?;
         let offset = cursor_offset(
             "wit_search_code",
@@ -3673,30 +3709,19 @@ impl WitOperations {
             prefix: path_prefix,
             excludes,
         };
-        let items = if snapshot.memory().is_some() {
-            search_memory_snapshot_window(
-                context,
-                &snapshot,
-                &queries,
-                &filters,
-                context_lines,
-                offset,
-                max_results + 1,
-            )
-            .await?
-        } else {
-            snapshot.require_disk_path()?;
-            search_snapshot_window(
-                context,
-                &snapshot,
-                &queries,
-                &filters,
-                context_lines,
-                offset,
-                max_results + 1,
-            )?
-        };
-        let page = paginate_window(
+        let mut report = ScanReport::for_page(args.show_skipped);
+        let items = SearchWindow {
+            queries: &queries,
+            filters,
+            context_lines,
+            function_context: args.function_context,
+            page_bytes: Some(max_bytes),
+            offset,
+            limit: max_results + 1,
+        }
+        .scan(context, &snapshot, &mut report)
+        .await?;
+        let page = paginate_scan(
             "wit_search_code",
             Some(snapshot.snapshot_id()),
             &fingerprint,
@@ -3705,6 +3730,8 @@ impl WitOperations {
             max_results,
             max_bytes,
             args.include_rendered_text,
+            Some(&report),
+            SearchItem::narrow,
             render_search_items,
         )?;
         context.check()?;
@@ -3809,9 +3836,11 @@ impl WitOperations {
             "query": query.as_ref().map(|(_, text)| text.clone()),
             "kinds": filter.kinds,
             "name": args.name,
+            "export": args.export,
             "max_files": max_files,
             "max_items": max_items,
             "include_rendered_text": args.include_rendered_text,
+            "show_skipped": args.show_skipped,
         }))?;
         let offset = cursor_offset(
             "wit_ast",
@@ -3820,6 +3849,40 @@ impl WitOperations {
             args.cursor.as_deref(),
         )?;
 
+        let mut report = ScanReport::for_page(args.show_skipped);
+        if let Some(public) = args.export.as_deref() {
+            if args.mode != AstMode::Symbols
+                || args.name.is_some()
+                || !args.kinds.is_empty()
+                || includes.is_some()
+                || language.is_some_and(|lang| lang != AstLanguage::Python)
+            {
+                return Err(
+                    "export requires Python symbols mode without name, kinds or globs".into(),
+                );
+            }
+            let items = export_items(
+                context,
+                &snapshot,
+                &path_prefix,
+                public,
+                max_files,
+                excludes.as_ref(),
+            )
+            .await?;
+            context.check()?;
+            return paginate_vec_with_offset(
+                "wit_ast",
+                Some(snapshot.snapshot_id()),
+                &fingerprint,
+                offset,
+                items,
+                max_items,
+                max_bytes,
+                args.include_rendered_text,
+                render_ast_items,
+            );
+        }
         // Phase 1: candidate files (both backends share the tree walk).
         let mut candidates: Vec<(String, String, AstLanguage)> = Vec::new();
         walk_tree(context, &snapshot, |entry| {
@@ -3831,9 +3894,6 @@ impl WitOperations {
                 || excludes
                     .as_ref()
                     .is_some_and(|set| set.is_match(&entry.path))
-                || entry
-                    .size
-                    .is_some_and(|size| size as usize > ast::MAX_AST_SOURCE_BYTES)
             {
                 return Ok(true);
             }
@@ -3848,8 +3908,19 @@ impl WitOperations {
             {
                 return Ok(true);
             }
+            if entry
+                .size
+                .is_some_and(|size| size > ast::MAX_AST_SOURCE_BYTES as u64)
+            {
+                report.skip(&entry.path, SkipReason::Oversized);
+                return Ok(true);
+            }
+            if !wit_contracts::ast::fits(candidates.len(), 1, 0, max_files) {
+                report.stopped = true;
+                return Ok(false);
+            }
             candidates.push((entry.path.clone(), entry.oid.clone(), file_language));
-            Ok(wit_contracts::ast::fits(candidates.len(), 1, 0, max_files))
+            Ok(true)
         })?;
 
         // Phase 2: parse each candidate and window the items.
@@ -3864,14 +3935,21 @@ impl WitOperations {
         'files: for (path, oid, file_language) in candidates {
             context.check()?;
             let text = if let Some(memory) = snapshot.memory() {
-                let Some(text) =
-                    scannable_blob(context, memory, &oid, ast::MAX_AST_SOURCE_BYTES as u64).await?
+                let Some(text) = scannable_blob(
+                    context,
+                    memory,
+                    &oid,
+                    ast::MAX_AST_SOURCE_BYTES as u64,
+                    &path,
+                    &mut report,
+                )
+                .await?
                 else {
                     continue;
                 };
                 text
             } else if let Some(blobs) = blobs.as_mut() {
-                match blobs.text(context, &oid, ast::MAX_AST_SOURCE_BYTES)? {
+                match blobs.text(context, &oid, ast::MAX_AST_SOURCE_BYTES, &path, &mut report)? {
                     Some(text) => text,
                     None => continue,
                 }
@@ -3913,7 +3991,7 @@ impl WitOperations {
                 seen += 1;
             }
         }
-        let page = paginate_window(
+        let page = paginate_scan(
             "wit_ast",
             Some(snapshot.snapshot_id()),
             &fingerprint,
@@ -3922,6 +4000,8 @@ impl WitOperations {
             max_items,
             max_bytes,
             args.include_rendered_text,
+            Some(&report),
+            |_| false,
             render_ast_items,
         )?;
         context.check()?;
@@ -4039,6 +4119,7 @@ impl WitOperations {
             "context_lines": context_lines,
             "max_results": max_results,
             "include_rendered_text": args.include_rendered_text,
+            "show_skipped": args.show_skipped,
         }))?;
         let offset = cursor_offset(
             "wit_context",
@@ -4051,29 +4132,18 @@ impl WitOperations {
             prefix: String::new(),
             excludes: None,
         };
-        let candidates = if snapshot.memory().is_some() {
-            search_memory_snapshot_window(
-                context,
-                &snapshot,
-                &queries,
-                &filters,
-                context_lines,
-                0,
-                MAX_CONTEXT_CANDIDATES + 1,
-            )
-            .await?
-        } else {
-            snapshot.require_disk_path()?;
-            search_snapshot_window(
-                context,
-                &snapshot,
-                &queries,
-                &filters,
-                context_lines,
-                0,
-                MAX_CONTEXT_CANDIDATES + 1,
-            )?
-        };
+        let mut report = ScanReport::for_page(args.show_skipped);
+        let candidates = SearchWindow {
+            queries: &queries,
+            filters,
+            context_lines,
+            function_context: false,
+            page_bytes: None,
+            offset: 0,
+            limit: MAX_CONTEXT_CANDIDATES + 1,
+        }
+        .scan(context, &snapshot, &mut report)
+        .await?;
         if candidates.len() > MAX_CONTEXT_CANDIDATES {
             return Err(format!(
                 "wit_context matched more than {MAX_CONTEXT_CANDIDATES} candidate windows; narrow queries or globs so deterministic ranking stays memory-bounded"
@@ -4085,7 +4155,7 @@ impl WitOperations {
             .skip(offset)
             .take(max_results + 1)
             .collect();
-        let page = paginate_window(
+        let page = paginate_scan(
             "wit_context",
             Some(snapshot.snapshot_id()),
             &fingerprint,
@@ -4094,6 +4164,8 @@ impl WitOperations {
             max_results,
             max_bytes,
             args.include_rendered_text,
+            Some(&report),
+            |_| false,
             render_context_items,
         )?;
         context.check()?;

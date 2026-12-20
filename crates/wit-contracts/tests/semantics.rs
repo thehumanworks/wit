@@ -218,3 +218,65 @@ fn eviction_deficit_is_exact_even_at_machine_width() {
         }
     }
 }
+
+#[test]
+fn repeats_survive_exactly_when_a_first_hit_count_puts_them_on_the_page() {
+    for known in 0..5 {
+        for possible in 0..5 {
+            for index in COUNTS {
+                for offset in COUNTS {
+                    for limit in COUNTS {
+                        let intersects = (known..=possible).any(|first| {
+                            let position = index as u128 + first as u128;
+                            (offset as u128..offset as u128 + limit as u128).contains(&position)
+                        });
+                        assert_eq!(
+                            mcp::repeat_in_window(index, known, possible, offset, limit),
+                            intersects
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn coverage_and_export_edges_fail_closed() {
+    for n in COUNTS {
+        for (more, stopped) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(
+                rg::complete(more, stopped, n),
+                (more, stopped, n) == (false, false, 0)
+            );
+            for visited in COUNTS {
+                for limit in COUNTS {
+                    assert_eq!(
+                        ast::follow_export(n, more, stopped, visited, limit),
+                        (n, more, stopped) == (1, true, false) && visited < limit
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn function_excerpts_retain_the_hit_even_at_line_number_boundaries() {
+    for first in [0, 1, 2, usize::MAX - 9] {
+        for last in first..=first + 8 {
+            for hit in first.saturating_sub(1)..=last + 1 {
+                for cap in 0..=10 {
+                    let got = ast::function_window(first, last, hit, cap);
+                    if first == 0 || hit < first || hit > last || cap == 0 {
+                        assert_eq!(got, None);
+                    } else {
+                        let size = cap.min(last - first + 1);
+                        let start = hit.saturating_sub(cap / 2).clamp(first, last - (size - 1));
+                        assert_eq!(got, Some((start, start + (size - 1))));
+                    }
+                }
+            }
+        }
+    }
+}

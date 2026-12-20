@@ -167,9 +167,9 @@ declare_operations! {
     SearchCode {
         name: "wit_search_code",
         code_method: "searchCode",
-        code_args: "({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, context_lines?, cursor?, max_results?, max_bytes? })",
+        code_args: "({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, context_lines?, function_context?, show_skipped?, cursor?, max_results?, max_bytes? })",
         code_example: "({ snapshot_id, queries: ['pub struct'], path_prefix: 'src', exclude: ['**/tests/**'] })",
-        description: "Search one immutable snapshot with regex queries; narrow results with path_prefix, glob/globs, and exclude filters",
+        description: "Search regexes, first hit per term before repeats. Check coverage before concluding absence. Narrow with path_prefix, glob/globs or exclude.",
         classification: Search,
         handler: search_code,
         input: SearchCodeArgs,
@@ -189,9 +189,9 @@ declare_operations! {
     Ast {
         name: "wit_ast",
         code_method: "ast",
-        code_args: "({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, query?, kinds?, name?, globs?, exclude?, max_files?, cursor?, max_items?, max_bytes? })",
+        code_args: "({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, query?, kinds?, name?, export?, globs?, exclude?, max_files?, show_skipped?, cursor?, max_items?, max_bytes? })",
         code_example: "({ snapshot_id, path: 'src', kinds: ['fn'], name: '^render$' })",
-        description: "Structural search on a snapshot via tree-sitter: mode 'symbols' (default) indexes definitions with exact line ranges, nesting, and signatures for rust/python/javascript/typescript/tsx/go/java/c; mode 'query' runs a raw tree-sitter query with a required language",
+        description: "Structural search on a snapshot via tree-sitter: mode 'symbols' (default) returns definitions with exact ranges or traces a Python export. Mode 'query' runs a raw query.",
         classification: Search,
         handler: ast,
         input: AstArgs,
@@ -200,7 +200,7 @@ declare_operations! {
     Context {
         name: "wit_context",
         code_method: "context",
-        code_args: "({ snapshot_id, queries, globs?, context_lines?, cursor?, max_results?, max_bytes? })",
+        code_args: "({ snapshot_id, queries, globs?, context_lines?, show_skipped?, cursor?, max_results?, max_bytes? })",
         code_example: "({ snapshot_id, queries: ['backend'], max_results: 10 })",
         description: "Gather deterministic ranked multi-file evidence from a snapshot; use when one answer needs several bounded supporting snippets",
         classification: Search,

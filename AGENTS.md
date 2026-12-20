@@ -85,11 +85,11 @@ This is a Cargo workspace with several crates:
 | `tree`     | `t`   | Show file tree of a repo (or subtree) | `-r` / `--repo`, `-l` (line counts + token estimates) |
 | `ls`       |       | List directory contents (non-recursive, one level) | `-r` / `--repo`, `-l` (line counts + token estimates) |
 | `cat`      |       | Print a file or an ordered batch of one-based line ranges at one commit. `WIT_CAT_MAX_LINES` defaults to 500 across the batch. | `-r`, `--ranges`, `--lines`, `--full`, `-n`, `-b`, `-s`, `-E`, `-T`, `-A` |
-| `rg`       | `grep` | Ripgrep-style search within a cached repo | `-r` / `--repo`, `-l`, `-g`, `-C`, `--files`, `--heading`, `--long` (sizes with `-l`) |
+| `rg`       | `grep` | Ripgrep-style search within a cached repo | `-r` / `--repo`, `-l`, `-g`, `-C`, `-W`, `--show-skipped`, `--files`, `--heading`, `--long` (sizes with `-l`) |
 | `sed`      |       | POSIX-style sed on a file from a cached repo | `-r` / `--repo`, `-n`, `-e`, `-f` |
 | `head`     |       | First N lines of a file (default: 10) | `-r` / `--repo`, `-n`, `-N` |
 | `tail`     |       | Last N lines / from line N onward | `-r` / `--repo`, `-n`, `-p`, `-N` |
-| `ast`      |       | tree-sitter structural search: `symbols` (definitions with exact ranges) or `query` (raw tree-sitter query) | `-k/--kind`, `--name`, `--source`, `-g`, `--lang`, `--json` |
+| `ast`      |       | tree-sitter structural search: `symbols` (definitions with exact ranges) or `query` (raw tree-sitter query) | `-k/--kind`, `--name`, `--source`, `--export`, `--show-skipped`, `-g`, `--lang`, `--json` |
 | `skill`    |       | Print or install the bundled agent skill | `load`, `install --path` |
 | `mcp`      |       | Start the MCP server (direct by default; Code Mode experimental) | `--transport stdio`, `--mode` |
 

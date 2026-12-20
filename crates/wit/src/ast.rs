@@ -14,6 +14,9 @@
 //! Grammars are compiled into the native binaries only; the wasm snapshot
 //! crate and the URL API keep their regex outline (see ADR 0008).
 
+mod exports;
+pub use exports::{ExportSite, trace_export};
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -470,6 +473,73 @@ pub fn symbols(
         .collect())
 }
 
+/// Keep a single match useful even in very long functions. The reported
+/// coordinates always describe the entire definition, not the excerpt.
+const FUNCTION_LINES: usize = 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct FunctionContext {
+    pub name: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub truncated: bool,
+}
+
+impl FunctionContext {
+    /// Zero-based, half-open interval for indexing source lines.
+    pub(crate) fn window(&self, hit: usize) -> (usize, usize) {
+        let (lo, hi) = wit_contracts::ast::function_window(
+            self.start_line,
+            self.end_line,
+            hit + 1,
+            FUNCTION_LINES,
+        )
+        .expect("the hit lies within the enclosing symbol");
+        (lo - 1, hi)
+    }
+}
+
+/// Built lazily for a file with a hit. Use the same names and coordinates
+/// as `wit ast symbols`, including methods and JS/TS arrow declarations.
+pub(crate) struct Functions(Vec<AstSymbol>);
+
+impl Functions {
+    pub fn for_file(path: &str, source: &str) -> Self {
+        let Some(lang) = AstLanguage::from_path(path) else {
+            return Self(Vec::new());
+        };
+        let arrows = matches!(
+            lang,
+            AstLanguage::JavaScript | AstLanguage::TypeScript | AstLanguage::Tsx
+        );
+        let mut definitions = symbols(lang, source, &SymbolFilter::default()).unwrap_or_default();
+        definitions.retain(|s| {
+            matches!(
+                s.kind.as_str(),
+                "fn" | "def" | "method" | "func" | "function" | "constructor"
+            ) || (arrows && s.kind == "const")
+        });
+        Self(definitions)
+    }
+
+    pub fn enclosing(&self, line_index: usize, column: usize) -> Option<FunctionContext> {
+        let hit = (line_index + 1, column);
+        let n = self
+            .0
+            .partition_point(|s| (s.start_line, s.start_col) <= hit);
+        let s = self.0[..n]
+            .iter()
+            .rev()
+            .find(|s| hit < (s.end_line, s.end_col))?;
+        Some(FunctionContext {
+            name: s.name.clone(),
+            start_line: s.start_line,
+            end_line: s.end_line,
+            truncated: s.end_line - s.start_line >= FUNCTION_LINES,
+        })
+    }
+}
+
 /// One capture from [`run_query`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstCapture {
@@ -873,6 +943,33 @@ export abstract class Base { abstract go(): void; }
         assert_eq!(
             format_captures("a.rs", &captures),
             "a.rs:1:1: @f (function_item) fn a() {}"
+        );
+    }
+
+    #[test]
+    fn function_context_disambiguates_same_line_calls_and_ignores_noncallables() {
+        for (file, src, expected) in [
+            ("app.js", "const a = () => 0; const b = () => 'hit';", "b"),
+            ("app.ts", "class App { run() { return 'hit'; } }", "run"),
+            ("app.rs", "fn outer() { fn inner() { hit(); } }", "inner"),
+            ("app.c", "int main() { return hit(); }", "main"),
+            ("App.java", "class App { App() { hit(); } }", "App"),
+        ] {
+            let function = Functions::for_file(file, src)
+                .enclosing(0, src.find("hit").unwrap())
+                .unwrap();
+            assert_eq!(function.name, expected);
+            assert!(!function.truncated);
+        }
+        assert!(
+            Functions::for_file("a.rs", "const X: u32 = 9;")
+                .enclosing(0, 15)
+                .is_none()
+        );
+        assert!(
+            Functions::for_file("a.txt", "fn f() {}")
+                .enclosing(0, 4)
+                .is_none()
         );
     }
 

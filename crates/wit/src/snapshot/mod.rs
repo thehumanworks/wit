@@ -9,9 +9,9 @@ mod memory_ops;
 pub use branches::list_remote_branches_api;
 
 pub use memory_ops::{
-    ensure_memory_paths_exist, filter_ignored_paths, grep_memory_snapshot, head_from_text,
-    preview_text, read_memory_text, tail_from_text, walk_memory_text_blobs,
-    walk_memory_text_blobs_filtered,
+    ensure_memory_paths_exist, filter_ignored_paths, grep_memory_snapshot, grep_memory_with_report,
+    head_from_text, preview_text, read_memory_text, tail_from_text, walk_memory_text_blobs,
+    walk_memory_text_blobs_filtered, walk_memory_with_report,
 };
 
 use crate::gitops::ops::{

@@ -60,6 +60,8 @@ function verify(dir, negative) {
 }
 
 const wrong = {
+  "ast::function_window": "Some((first, last))",
+  "ast::follow_export": "true",
   "ast::encloses": "true",
   "ast::fits": "true",
   "ast::keep": "true",
@@ -80,6 +82,7 @@ const wrong = {
   "lines::range": "Some((first, last))",
   "lines::read_page": "Some((0, total))",
   "lines::tail": "0",
+  "mcp::repeat_in_window": "true",
   "mcp::allowed": "true",
   "mcp::budget": "(limit, false)",
   "mcp::charge": "Some(used)",
@@ -102,6 +105,7 @@ const wrong = {
   "refs::reuse": "identity",
   "refs::snapshot_id": "String::new()",
   "refs::same_commit": "a.len() == b.len()",
+  "rg::complete": "!has_more",
   "rg::windows": "Some(Vec::new())",
   "search::gap": "previous.is_some()",
   "search::page": "Page { take: received, more: false, incomplete: false }",

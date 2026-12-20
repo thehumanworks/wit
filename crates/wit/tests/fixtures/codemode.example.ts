@@ -28,12 +28,16 @@ async function inspectRepository(): Promise<string> {
 
   const search = await codemode.wit.searchCode({
     snapshot_id: opened.snapshot_id,
-    queries: ["OperationDescriptor"],
+    queries: ["OperationDescriptor", "dispatch"],
+    function_context: true,
+    show_skipped: true,
     path_prefix: "crates/wit/src",
     glob: "**/*.rs",
     exclude: ["**/tests/**"],
   });
 
+  const complete: boolean | undefined = search.coverage?.complete;
+  const truncated: boolean | undefined = search.items[0]?.function?.truncated;
   const definitions = await codemode.wit.ast({
     snapshot_id: opened.snapshot_id,
     path: "crates/wit/src",
@@ -60,7 +64,7 @@ async function inspectRepository(): Promise<string> {
   const resolvedRef: string | undefined = refs.items[0]?.resolved_ref;
   const readText: string = read.text;
   const contextScore: number | undefined = context.items[0]?.score;
-  return `${astHelp.name}:${readHelp.name}:${repositoryName ?? "none"}:${resolvedRef ?? "none"}:${firstPath ?? "none"}:${firstLine ?? 0}:${readText.length}:${contextScore ?? 0}`;
+  return `${complete}:${truncated}:${astHelp.name}:${readHelp.name}:${repositoryName ?? "none"}:${resolvedRef ?? "none"}:${firstPath ?? "none"}:${firstLine ?? 0}:${readText.length}:${contextScore ?? 0}`;
 }
 
 void inspectRepository();

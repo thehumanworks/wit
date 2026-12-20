@@ -176,6 +176,46 @@ pub fn agent_text(value: &Value) -> String {
     let has_more = shared.remove("has_more");
     let next_cursor = shared.remove("next_cursor");
 
+    if let Some(coverage) = shared.remove("coverage") {
+        if let Some(status) = coverage["query_status"].as_array() {
+            let states = status.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            out.push(format!("queries (input order): {}", states.join(", ")));
+        }
+        if coverage["complete"] == false {
+            let mut gaps = Vec::new();
+            if has_more == Some(Value::Bool(true)) {
+                gaps.push("more results available".to_string());
+            }
+            if coverage["file_limit_reached"] == true {
+                gaps.push("max_files reached".into());
+            }
+            let skipped = coverage["skipped_files"].as_u64().unwrap_or(0);
+            if skipped > 0 {
+                let noun = if skipped == 1 { "file" } else { "files" };
+                gaps.push(format!(
+                    "skipped {skipped} {noun} ({} oversized, {} binary or non-UTF-8)",
+                    coverage["oversized"], coverage["binary"]
+                ));
+                if coverage["skipped_paths"].is_null() && coverage["paths_truncated"] != true {
+                    gaps.push("use show_skipped=true for paths".into());
+                }
+            }
+            out.push(format!("incomplete search: {}", gaps.join(", ")));
+            if let Some(paths) = coverage["skipped_paths"].as_array() {
+                for entry in paths {
+                    if let (Some(path), Some(reason)) =
+                        (entry["path"].as_str(), entry["reason"].as_str())
+                    {
+                        out.push(format!("skipped ({reason}): {path}"));
+                    }
+                }
+            }
+            if coverage["paths_truncated"] == true {
+                out.push("skipped path list truncated".into());
+            }
+        }
+    }
+
     // wit_read format=lines, and line arrays in general.
     if let Some(Value::Array(lines)) = shared.remove("lines") {
         out.push(String::new());
@@ -272,7 +312,11 @@ fn coalesce_snippets(items: Vec<Map<String, Value>>) -> Vec<Map<String, Value>> 
                 previous.get("lines").is_some_and(Value::is_array)
                     && item.get("lines").is_some_and(Value::is_array)
                     && previous.get("path") == item.get("path")
-                    && line_range(previous).is_some_and(|(_, end)| start <= end + 1)
+                    && previous.get("function") == item.get("function")
+                    && previous.get("query") == item.get("query")
+                    && line_range(previous).is_some_and(|(first, end)| {
+                        first <= start && start <= end.saturating_add(1)
+                    })
             }
             _ => false,
         };
@@ -314,12 +358,6 @@ fn coalesce_snippets(items: Vec<Map<String, Value>>) -> Vec<Map<String, Value>> 
                 previous.insert("end_line".into(), end);
             }
         }
-        if previous.get("query") != item.get("query")
-            && let (Some(Value::String(a)), Some(Value::String(b))) =
-                (previous.get("query").cloned(), item.get("query"))
-        {
-            previous.insert("query".into(), Value::String(format!("{a} | {b}")));
-        }
     }
     out
 }
@@ -345,6 +383,19 @@ fn render_item(item: &Map<String, Value>) -> Vec<String> {
         } else {
             format!("{path}:{start}-{end}")
         });
+    }
+    if let Some(function) = item.remove("function") {
+        let cut = if function["truncated"] == true {
+            " (truncated)"
+        } else {
+            ""
+        };
+        head.push(format!(
+            "{} lines {}-{}{cut}",
+            function["name"].as_str().unwrap_or_default(),
+            function["start_line"],
+            function["end_line"]
+        ));
     }
     let rest = fields(&item);
     if !rest.is_empty() {
@@ -485,6 +536,21 @@ mod tests {
             agent_text(&value),
             "repo: o/r\npath: a.rs\nquery=x\n\nmatch_lines=3,6\n1: l1\n2: l2\n3: l3\n4: l4\n5: l5\n6: l6\n7: l7\n8: l8\n\nmatch_line=21\n20: l20\n21: l21\n22: l22"
         );
+    }
+
+    #[test]
+    fn promoted_hits_never_hide_earlier_lines_or_their_query() {
+        let item = |n, q| {
+            json!({
+                "path":"a.rs", "start_line":n, "end_line":n, "match_line":n, "query":q,
+                "lines":[{"line_number":n,"text":format!("line {n}")}]
+            })
+        };
+        let text =
+            agent_text(&json!({"items":[item(1,"timeout"), item(50,"retry"), item(2,"timeout")]}));
+        assert!(text.contains("50: line 50"));
+        assert!(text.contains("2: line 2"));
+        assert!(text.contains("query=retry"));
     }
 
     #[test]

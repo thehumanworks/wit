@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod codemode;
 pub mod codemode_policy;
+pub mod coverage;
 pub mod gitops;
 pub mod mcp;
 mod mcp_text;
