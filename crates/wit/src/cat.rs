@@ -8,7 +8,7 @@ use anyhow::{Context, ensure};
 use futures_util::{StreamExt, stream};
 use std::collections::BTreeMap;
 use wit::gitops::ops::{CacheAcquisitionMode, IgnoreMatcher, read_file};
-use wit::snapshot::{CliSnapshotBackend, read_memory_text};
+use wit::snapshot::CliSnapshotBackend;
 use wit_snapshot::{
     GitHubHttpClient, MemoryBackend, RepoSnapshot, memory::MAX_SCOPED_PATHS, normalize_repo_path,
     split_owner_repo,
@@ -304,25 +304,35 @@ impl Batch {
         group: &[String],
         remaining: &mut usize,
     ) -> anyhow::Result<()> {
-        let mut paths = BTreeMap::<String, Vec<_>>::new();
+        let mut paths = BTreeMap::<String, (usize, Vec<_>)>::new();
         for path in group {
             let resolved = snapshot
                 .resolve_path_filtered(path, |p| !self.ignore.is_ignored(p))
                 .await?;
             self.cite(path, &resolved);
-            paths.entry(resolved).or_default().push(path);
+            let (through, aliases) = paths.entry(resolved).or_default();
+            for &i in &self.files[path] {
+                *through = (*through).max(self.excerpts[i].last);
+            }
+            aliases.push(path);
         }
         let entries = paths
             .keys()
             .filter_map(|p| snapshot.entry(p))
             .collect::<Vec<_>>();
+        // Avoid retaining several large raw bodies at once.
+        let large = entries.iter().any(|entry| {
+            entry
+                .size
+                .is_some_and(|n| n > snapshot.limits().max_blob_bytes)
+        });
         snapshot.prefetch_files(&entries).await?;
         let mut reads = stream::iter(paths)
-            .map(|(path, aliases)| async move {
-                let content = read_memory_text(snapshot, &path, &[]).await;
+            .map(|(path, (through, aliases))| async move {
+                let content = snapshot.source_for_lines(&path, through).await;
                 (path, aliases, content)
             })
-            .buffered(4);
+            .buffered(if large { 1 } else { 4 });
         while let Some((path, aliases, result)) = reads.next().await {
             let content = result.with_context(|| format!("could not read {path}"))?;
             for alias in aliases {

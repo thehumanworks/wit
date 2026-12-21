@@ -1053,3 +1053,31 @@ async fn long_line_excerpts_reach_both_code_mode_search_methods() -> anyhow::Res
     shutdown_client(client).await?;
     wait_for_empty_directory(temp.path()).await
 }
+
+#[tokio::test]
+async fn named_large_file_search_in_code_mode_is_confined_to_the_selected_file()
+-> anyhow::Result<()> {
+    let _serial = lock_stdio_child_tests().await;
+    let temp = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let fixture = seed_cached_repo(cache.path())?;
+    let sha = move_main_branch(
+        &fixture,
+        &format!("header\nneedle\n{}", "x".repeat(4 << 20)),
+    )?;
+    let client = start_code_client(temp.path(), Some((cache.path(), &fixture.git_config))).await?;
+    let result = call_code_success(
+        &client,
+        &format!(r#"
+        const args = {{snapshot_id: "owner/repo@{sha}", queries: ["needle"], context_lines: 0}};
+        const broad = await codemode.wit.searchCode(args);
+        const hit = await codemode.wit.searchCode({{...args, path_prefix: "README.md"}});
+        const read = await codemode.wit.read({{snapshot_id: args.snapshot_id, path: "README.md", start_line: 2, end_line: 2}});
+        return [broad.coverage.oversized, hit.items[0].match_line, read.text,
+                hit.items[0].blob_sha === read.blob_sha, read.commit_sha];
+        "#),
+    ).await?;
+    assert_eq!(result, json!([1, 2, "needle", true, sha]));
+    shutdown_client(client).await?;
+    wait_for_empty_directory(temp.path()).await
+}

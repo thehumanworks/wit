@@ -157,6 +157,40 @@ pub fn offsets(bytes: &[u8]) -> (out: Vec<usize>)
 }
 
 
+pub open spec fn line_feeds(bytes: Seq<u8>, n: int) -> int
+    decreases n,
+{
+    if n <= 0 || n > bytes.len() { 0 }
+    else { line_feeds(bytes, n - 1) + if bytes[n - 1] == 10 { 1int } else { 0int } }
+}
+
+/// A network chunk may end inside a code point, a CRLF, or a line.
+/// Only LF spends a line. Return the exact prefix through the last
+/// requested LF, or the entire chunk and the remaining line count.
+pub fn chunk(bytes: &[u8], needed: usize) -> (r: (usize, usize))
+    ensures
+        r.0 <= bytes.len(), r.1 <= needed,
+        (r.0 == 0 && needed == 0) || needed > 0,
+        line_feeds(bytes@, r.0 as int) == needed - r.1,
+        r.1 > 0 ==> r.0 == bytes.len(),
+        r.1 == 0 && needed > 0 ==> r.0 > 0 && bytes@[r.0 - 1] == 10,
+{
+    let mut n = 0usize;
+    let mut left = needed;
+    while n < bytes.len() && left > 0
+        invariant
+            n <= bytes.len(), left <= needed,
+            needed == 0 ==> n == 0,
+            line_feeds(bytes@, n as int) == needed - left,
+            left == 0 && needed > 0 ==> n > 0 && bytes@[n - 1] == 10,
+        decreases bytes.len() - n,
+    {
+        if bytes[n] == b'\n' { left -= 1; }
+        n += 1;
+    }
+    (n, left)
+}
+
 /// The returned pair is the zero-based part of an inclusive read visible on
 /// this page. No earlier record is repeated and there is no gap before it.
 pub fn read_page(total: usize, first: usize, last: usize, offset: usize, limit: usize)

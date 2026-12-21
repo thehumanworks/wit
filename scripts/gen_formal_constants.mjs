@@ -455,6 +455,7 @@ const memorySources = [
   read("crates/wit-snapshot/src/memory/browse.rs"),
   read("crates/wit-snapshot/src/memory/browse/locate.rs"),
   read("crates/wit-snapshot/src/memory/links.rs"),
+  read("crates/wit-snapshot/src/memory/raw.rs"),
   read("crates/wit-snapshot/src/symlink.rs"),
   read("crates/wit-snapshot/src/memory/files.rs"),
   body(cliRel, cli, "open_memory_snapshot\\(", "open_memory_snapshot"),

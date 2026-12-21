@@ -490,3 +490,55 @@ fn rg_excerpts_centre_or_split_the_actual_match() {
     assert_eq!(rg::excerpt(n, n, n, 8), Some((n - 8, n, n, n)));
     assert_eq!(rg::excerpt(n, 0, n, 8), Some((0, 4, n - 4, n)));
 }
+
+#[test]
+fn streamed_prefix_is_independent_of_network_packet_boundaries() {
+    for text in ["", "x", "\n", "aa\nbbb\n", "λ\r\n🐝\n\nlast", "\rno-lf"] {
+        let bytes = text.as_bytes();
+        for end in [0, 1, 2, 3, 5, usize::MAX] {
+            let expected = text.split_inclusive('\n').take(end).collect::<String>();
+            let remaining = end - expected.matches('\n').count();
+            for cut in 0..=bytes.len() {
+                let (first, left) = lines::chunk(&bytes[..cut], end);
+                let (second, left) = lines::chunk(&bytes[cut..], left);
+                assert_eq!(
+                    [&bytes[..first], &bytes[cut..cut + second]].concat(),
+                    expected.as_bytes()
+                );
+                assert_eq!(left, remaining);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_explicit_text_reads_can_expand_the_scan_budget() {
+    use wit_contracts::cache::{cache_whole, fits_chunk, text_limit};
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    for paths in COUNTS {
+        for file in [true, false] {
+            assert_eq!(
+                text_limit(paths, file, 512),
+                match (paths, file) {
+                    (1, true) => LIMIT,
+                    _ => 512,
+                }
+            );
+        }
+    }
+    for size in [0, 17, LIMIT, LIMIT + 1, u64::MAX] {
+        for used in [0, 1, 17, LIMIT as usize, usize::MAX] {
+            for amount in [0, 1, 16, LIMIT as usize, usize::MAX] {
+                let combined = used as u128 + amount as u128;
+                assert_eq!(
+                    fits_chunk(used, amount, size),
+                    size <= LIMIT && combined <= size as u128
+                );
+                assert_eq!(
+                    cache_whole(used, size, amount),
+                    u64::try_from(used).ok() == Some(size) && size <= amount as u64
+                );
+            }
+        }
+    }
+}

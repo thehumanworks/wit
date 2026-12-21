@@ -9,6 +9,8 @@ mod browse;
 mod files;
 mod links;
 #[cfg(feature = "http")]
+mod raw;
+#[cfg(feature = "http")]
 pub use browse::{MemoryPin, SymbolIndex};
 
 use crate::{
@@ -28,7 +30,8 @@ pub const MAX_SCOPED_PATHS: usize = 8;
 
 /// Default max entries accepted from a recursive GitHub tree response.
 pub const DEFAULT_MAX_TREE_ENTRIES: usize = 50_000;
-/// Default max blob size (bytes) the memory path will fetch/decode.
+/// Default byte limit for ordinary reads and CLI scans. Named text reads
+/// may supply a separate cap without enlarging the decoded blob cache.
 pub const DEFAULT_MAX_BLOB_BYTES: u64 = 1_048_576;
 /// Default total decoded blob cache budget.
 pub const DEFAULT_MEMORY_BUDGET_BYTES: usize = 8 * 1024 * 1024;
@@ -56,6 +59,20 @@ pub trait GitHubHttpClient: Send + Sync {
         &self,
         path: &str,
     ) -> impl std::future::Future<Output = SnapshotResult<(u16, String)>> + Send;
+
+    /// Optional native transport for a large, indexed blob. Return the
+    /// complete bytes or a prefix through the requested LF. Clients without
+    /// this capability use the ordinary blob endpoint and cache limits.
+    #[cfg(feature = "http")]
+    fn raw_blob(
+        &self,
+        _repo: &str,
+        _sha: &str,
+        _size: u64,
+        _through: usize,
+    ) -> impl std::future::Future<Output = SnapshotResult<Option<Vec<u8>>>> + Send {
+        std::future::ready(Ok(None))
+    }
 
     /// Optional native acceleration. A miss always leaves the authoritative
     /// per-blob REST path available. Fixture and wasm clients need only get_json.
@@ -97,6 +114,35 @@ impl ReqwestGitHubClient {
         })
     }
 
+    // Apply the same API boundary and authentication to JSON and raw reads.
+    fn api_get(&self, path: &str) -> SnapshotResult<reqwest::RequestBuilder> {
+        let url = if path.starts_with("http://") || path.starts_with("https://") {
+            path.to_string()
+        } else {
+            format!("{}/{}", self.base_url, path.trim_start_matches('/'))
+        };
+        let base = reqwest::Url::parse(&self.base_url)
+            .map_err(|_| SnapshotError::Other("invalid API base".into()))?;
+        let target = reqwest::Url::parse(&url)
+            .map_err(|_| SnapshotError::Other("invalid API request".into()))?;
+        if base.origin() != target.origin()
+            || !target.username().is_empty()
+            || target.password().is_some()
+            || !target
+                .path()
+                .starts_with(&format!("{}/", base.path().trim_end_matches('/')))
+        {
+            return Err(SnapshotError::Other(
+                "GitHub request outside configured API boundary".into(),
+            ));
+        }
+        let mut request = self.client.get(&url);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        Ok(request)
+    }
+
     pub fn from_env() -> SnapshotResult<Self> {
         crate_tls_note();
         let host = crate::auth::hostname()?;
@@ -129,34 +175,20 @@ impl GitHubHttpClient for ReqwestGitHubClient {
         .await
     }
 
+    async fn raw_blob(
+        &self,
+        repo: &str,
+        sha: &str,
+        size: u64,
+        through: usize,
+    ) -> SnapshotResult<Option<Vec<u8>>> {
+        self.fetch_raw(repo, sha, size, through).await.map(Some)
+    }
+
     async fn get_json(&self, path: &str) -> SnapshotResult<(u16, String)> {
-        let url = if path.starts_with("http://") || path.starts_with("https://") {
-            path.to_string()
-        } else {
-            format!("{}/{}", self.base_url, path.trim_start_matches('/'))
-        };
-        let base = reqwest::Url::parse(&self.base_url)
-            .map_err(|_| SnapshotError::Other("invalid API base".into()))?;
-        let target = reqwest::Url::parse(&url)
-            .map_err(|_| SnapshotError::Other("invalid API request".into()))?;
-        if base.origin() != target.origin()
-            || !target.username().is_empty()
-            || target.password().is_some()
-            || !target
-                .path()
-                .starts_with(&format!("{}/", base.path().trim_end_matches('/')))
-        {
-            return Err(SnapshotError::Other(
-                "GitHub request outside configured API boundary".into(),
-            ));
-        }
-        let mut request = self
-            .client
-            .get(&url)
+        let request = self
+            .api_get(path)?
             .header("Accept", "application/vnd.github+json");
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
         let response = request
             .send()
             .await
@@ -390,19 +422,10 @@ where
     /// index instead of a linear walk to recover each blob's declared size.
     pub async fn read_limited(&self, path: &str, max_bytes: u64) -> SnapshotResult<FileContent> {
         let path = self.resolve_path(path).await?;
-        if path.is_empty() {
-            return Err(SnapshotError::NotAFile(
-                "path must identify a file".to_string(),
-            ));
-        }
-        let node = self
-            .nodes
-            .get(&path)
-            .ok_or_else(|| SnapshotError::MissingPath(path.clone()))?;
-        if node.kind != EntryKind::File {
-            return Err(SnapshotError::NotAFile(path));
-        }
-        let text = self.text(&node.sha, node.size, max_bytes, &path).await?;
+        let node = self.file_node(&path)?;
+        let text = self
+            .text(&node.sha, node.size, max_bytes, &path, usize::MAX)
+            .await?;
         Ok(FileContent {
             path,
             blob_sha: node.sha.clone(),
@@ -412,6 +435,39 @@ where
         })
     }
 
+    fn file_node(&self, path: &str) -> SnapshotResult<&TreeNode> {
+        if path.is_empty() {
+            return Err(SnapshotError::NotAFile(
+                "path must identify a file".to_string(),
+            ));
+        }
+        let node = self
+            .nodes
+            .get(path)
+            .ok_or_else(|| SnapshotError::MissingPath(path.to_owned()))?;
+        if node.kind != EntryKind::File {
+            return Err(SnapshotError::NotAFile(path.into()));
+        }
+        Ok(node)
+    }
+
+    /// Enough source to select lines through the given one-based line.
+    /// Small or already cached sources can be longer. Never use the
+    /// returned length as an end-of-file indicator for an earlier cut.
+    #[cfg(feature = "http")]
+    pub async fn source_for_lines(&self, path: &str, through: usize) -> SnapshotResult<String> {
+        let path = self.resolve_path(path).await?;
+        let node = self.file_node(&path)?;
+        self.text(
+            &node.sha,
+            node.size,
+            wit_contracts::cache::NAMED_TEXT_BYTES,
+            &path,
+            through,
+        )
+        .await
+    }
+
     /// Fetch and decode a blob by SHA (used by MCP list metadata / read-by-oid).
     pub async fn blob_text_by_sha(&self, sha: &str, max_bytes: u64) -> SnapshotResult<String> {
         let declared = self
@@ -419,7 +475,7 @@ where
             .values()
             .find(|node| node.sha == sha && node.kind == EntryKind::File)
             .and_then(|node| node.size);
-        self.text(sha, declared, max_bytes, &format!("blob {sha}"))
+        self.text(sha, declared, max_bytes, &format!("blob {sha}"), usize::MAX)
             .await
     }
 
@@ -429,6 +485,7 @@ where
         declared: Option<u64>,
         max_bytes: u64,
         label: &str,
+        _through: usize,
     ) -> SnapshotResult<String> {
         if let Some(size) = declared
             && size > max_bytes
@@ -458,6 +515,19 @@ where
             check_size(hit.len())?;
             hit
         } else {
+            // Only use the raw transport after applying the caller's limit.
+            // This also avoids base64 expansion for already eligible MCP blobs.
+            #[cfg(feature = "http")]
+            if let Some(size) = declared
+                && size > DEFAULT_MAX_BLOB_BYTES
+                && size <= wit_contracts::cache::NAMED_TEXT_BYTES
+                && let Some(bytes) = self
+                    .client
+                    .raw_blob(&self.provenance.repo, sha, size, _through)
+                    .await?
+            {
+                return self.raw_text(sha, size, label, bytes, _through);
+            }
             let (status, body) = self
                 .client
                 .get_json(&format!(

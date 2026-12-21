@@ -116,6 +116,7 @@ impl<C: GitHubHttpClient + 'static> MemorySnapshot<C> {
                             node.size,
                             MAX_LINK_BYTES.min(self.limits.max_blob_bytes),
                             prefix,
+                            usize::MAX,
                         )
                         .await?;
                     walk.follow(&target)?;

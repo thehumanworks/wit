@@ -109,9 +109,9 @@ export interface WitCodeModeApi {
   /** List bounded repository structure from a snapshot with explicit depth; use format: 'paths' for a compact paths-only result */
   list(arguments: ListInput & { format: "paths" }): Promise<CompactListPage>;
   list(arguments: ListInput & { format?: "structured" }): Promise<StructuredListPage>;
-  /** Search regexes, first hit per term before repeats. […] marks cuts on long lines. Narrow with path_prefix or globs. Check coverage before concluding absence. */
+  /** Search regexes, first hit per term before repeats. […] marks cuts on long lines. Check coverage before concluding absence. Retry an oversized file alone in path_prefix (up to 16 MiB). */
   searchCode(arguments: SearchCodeInput): Promise<SearchCodeResult>;
-  /** Read original lines by one-based inclusive range. In-repo links cite the destination. */
+  /** Read original lines by one-based inclusive range in files up to 16 MiB. In-repo links cite the destination. */
   read(arguments: ReadInput & { format: "structured" }): Promise<StructuredReadPage>;
   read(arguments: ReadInput & { format: "lines" }): Promise<CompactReadLinesPage>;
   read(arguments: ReadInput & { format?: "text" }): Promise<CompactReadTextPage>;

@@ -34,8 +34,17 @@ impl SearchPathFilters {
         accepts: impl Fn(&str) -> bool,
         mut visit: impl FnMut(&str, &str, &str, &mut ScanReport) -> Result<bool, String>,
     ) -> Result<(), String> {
-        const MAX_BYTES: u64 = ast::MAX_AST_SOURCE_BYTES as u64;
+        let limit = |file| {
+            wit_contracts::cache::text_limit(
+                usize::from(!self.prefix.is_empty()),
+                self.text_search && file,
+                ast::MAX_AST_SOURCE_BYTES as u64,
+            )
+        };
         if let Some(memory) = snapshot.memory() {
+            let exact = memory
+                .entry(&self.prefix)
+                .is_some_and(|e| e.kind == EntryKind::File);
             let entries = memory.walk_entries().into_iter().filter(|entry| {
                 entry.kind == EntryKind::File && self.accepts(&entry.path) && accepts(&entry.path)
             });
@@ -46,7 +55,7 @@ impl SearchPathFilters {
                     memory,
                     entries,
                     max_files,
-                    MAX_BYTES,
+                    limit(exact),
                     self.go_target,
                     report,
                     |path, oid, text, report| {
@@ -64,7 +73,8 @@ impl SearchPathFilters {
                 if entry.kind != "blob" || !self.accepts(&entry.path) || !accepts(&entry.path) {
                     return Ok(true);
                 }
-                if entry.size.is_some_and(|size| size > MAX_BYTES) {
+                let max_bytes = limit(entry.path == self.prefix);
+                if entry.size.is_some_and(|size| size > max_bytes) {
                     report.skip(&entry.path, SkipReason::Oversized);
                     return Ok(true);
                 }
@@ -73,7 +83,7 @@ impl SearchPathFilters {
                     return Ok(false);
                 }
                 let Some(text) =
-                    blobs.text(context, &entry.oid, MAX_BYTES as usize, &entry.path, report)?
+                    blobs.text(context, &entry.oid, max_bytes as usize, &entry.path, report)?
                 else {
                     return Ok(true);
                 };
@@ -401,8 +411,12 @@ mod tests {
                     .unwrap();
             }
         }
+        with_snapshot(snap)
+    }
+
+    fn with_snapshot(snap: MemorySnapshot<ReqwestGitHubClient>) -> (WitOperations, String) {
         let ops = WitOperations::with_backend(CliSnapshotBackend::Memory);
-        let id = snapshot_id("o/r", "abc");
+        let id = snapshot_id("o/r", &snap.provenance().commit_sha);
         ops.publish_snapshot(
             &OperationContext::default(),
             id.clone(),
@@ -672,6 +686,120 @@ mod tests {
             assert_eq!(coverage.complete, !stopped);
             assert_eq!(coverage.file_limit_reached, stopped);
         }
+    }
+
+    #[tokio::test]
+    async fn named_large_file_pages_retain_the_lookahead_and_blob_identity() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let blob = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let data = format!("one\nα\r\n\nthree\nfour\nfive\n{}last", ".".repeat(1 << 20));
+        let snap = snapshot_from_tree_json(
+            Arc::new(ReqwestGitHubClient::new(server.uri(), None).unwrap()),
+            "o/r",
+            "main",
+            commit,
+            "tree",
+            &json!({"tree":[{"type":"blob","path":"data.txt","sha":blob,"size":data.len()}]})
+                .to_string(),
+            MemoryBackendLimits::default(),
+        )
+        .unwrap();
+        let (ops, id) = with_snapshot(snap);
+        let ctx = OperationContext::default();
+        let mut request = json!({"snapshot_id":id,"path":"data.txt","start_line":2,"max_lines":2,"end_line":5,"format":"lines"});
+        // A cancellation while the raw GET is pending must not advance
+        // the cursor or supply a stale prefix to the next operation.
+        {
+            let cancelled = OperationContext::default();
+            let signal = cancelled.cancellation();
+            let _once = Mock::given(path(format!("/repos/o/r/git/blobs/{blob}")))
+                .respond_with(move |_: &wiremock::Request| {
+                    signal.cancel();
+                    ResponseTemplate::new(503)
+                })
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let err = ops
+                .dispatch(&cancelled, "wit_read", request.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.message, crate::operation_context::OPERATION_CANCELLED);
+        }
+        Mock::given(path(format!("/repos/o/r/git/blobs/{blob}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(data))
+            .expect(2)
+            .mount(&server)
+            .await;
+        for (first, expected, more) in [(2, ["α", ""], true), (4, ["three", "four"], false)] {
+            let page = ops
+                .dispatch(&ctx, "wit_read", request.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                page["lines"],
+                json!([
+                    {"line_number":first,"text":expected[0]},
+                    {"line_number":first+1,"text":expected[1]}
+                ])
+            );
+            assert_eq!(page["commit_sha"], commit);
+            assert_eq!(page["blob_sha"], blob);
+            assert_eq!(page["start_line"], first);
+            assert_eq!(page["end_line"], first + 1);
+            assert_eq!(page["has_more"], more);
+            request["cursor"] = page["next_cursor"].clone();
+        }
+    }
+
+    #[tokio::test]
+    async fn named_large_file_search_preserves_cursors_filters_and_ast_limits() {
+        let path = "src/spec.rs";
+        let text = format!("{}\nfn first() {{}}\nfn second() {{}}", " ".repeat(4 << 20));
+        let (ops, id) = fixture(&[(path, &text)]);
+        let ctx = OperationContext::default();
+        let mut args = SearchCodeArgs {
+            snapshot_id: id.clone(),
+            queries: vec!["fn ".into()],
+            context_lines: Some(0),
+            max_results: Some(1),
+            path_prefix: Some(path.into()),
+            ..Default::default()
+        };
+        let page = ops.search_code(&ctx, args.clone()).await.unwrap();
+        assert!(page.has_more);
+        assert_eq!(page.items[0].match_line, 2);
+        args.cursor = page.next_cursor;
+        let next = ops.search_code(&ctx, args.clone()).await.unwrap();
+        assert_eq!(next.items[0].match_line, 3);
+        assert!(next.coverage.unwrap().complete);
+        args.cursor = None;
+        args.exclude = vec![path.into()];
+        assert!(
+            ops.search_code(&ctx, args.clone())
+                .await
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        args.exclude.clear();
+        args.path_prefix = Some("src".into());
+        let scope = ops.search_code(&ctx, args).await.unwrap();
+        assert_eq!(scope.coverage.unwrap().oversized, 1);
+        let ast = ops
+            .ast(
+                &ctx,
+                AstArgs {
+                    snapshot_id: id,
+                    path: Some(path.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ast.coverage.unwrap().oversized, 1);
     }
 
     #[tokio::test]

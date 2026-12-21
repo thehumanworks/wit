@@ -396,11 +396,53 @@ WIT_BEFORE=/path/to/v0.1.82 WIT_AFTER=/path/to/wit \
   NODE_PATH="$work/node_modules" node benchmarks/navigation/evidence.cjs
 ```
 
+## Reading large files at a known path on 21 December 2026
+
+The [live replay](large-files.cjs) checks two independent operations
+per file. Read a specified line. Find that line with a text search.
+Each request supplies the file and commit. One call has to return the
+correct line. MCP must also return the pinned path, commit and Git blob
+ID. The script checks an empty Wit cache directory throughout.
+
+| Native memory mode | v0.1.83 | Updated |
+| --- | ---: | ---: |
+| CLI | 0/8 | 8/8 |
+| Direct MCP | 3/8 | 8/8 |
+| Code Mode | 3/8 | 8/8 |
+
+| Public source | Bytes | Expected evidence |
+| --- | ---: | --- |
+| [Node.js SQLite](https://github.com/nodejs/node/blob/191b8584e245a1badb02842c258e7c86a099cfe0/deps/sqlite/sqlite3.c#L470) | 9,796,105 | SQLite version 3.55.0 on line 470 |
+| [GitHub REST description](https://github.com/github/rest-api-description/blob/d839062202969f0d38fbf465c8bf96ce4dfb4ae7/descriptions/api.github.com/api.github.com.json#L80754) | 14,693,882 | Get repository content on line 80,754 |
+| [TypeScript checker](https://github.com/microsoft/TypeScript/blob/c63de15a992d37f0d6cec03ac7631872838602cb/src/compiler/checker.ts#L37714) | 3,121,747 | `checkCallExpression` on line 37,714 |
+| [Kubernetes API](https://github.com/kubernetes/kubernetes/blob/6554a3ac262b52ce0a369cb8174d03077ce36c17/api/openapi-spec/swagger.json#L10848) | 4,381,083 | PodSpec definition on line 10,848 |
+
+The control resolves each path with `gh api`, fetches the raw Git blob,
+checks its object ID with `git hash-object` and verifies the line and
+local `rg` hit. It answers all eight questions. Wit can now answer them
+without leaving the pinned workflow. CLI `cat` preserves the original
+line terminator. Search and MCP return line content.
+
+These cases deliberately cross the old scan and cache limits. They
+measure retrieval at known paths, not general accuracy or latency.
+File sizes are source bytes, not network measurements. A text search
+can transfer the whole file. A finite range can finish earlier, as
+[the local HTTP test](../../crates/wit-snapshot/tests/large_files.rs)
+checks by withholding the rest of the response.
+
+Run with Node, Git, a signed-in GitHub CLI and ripgrep. Use the two
+executable paths to compare with the previous release.
+
+```bash
+WIT_BEFORE=/path/to/v0.1.83 WIT_AFTER=/path/to/wit \
+  node benchmarks/navigation/large-files.cjs
+```
+
 ## What to pursue next
 
 Keep the small set of familiar commands. Prioritize scoped reads and compact
 evidence over adding more command families. Measure a held-out set of
 unfamiliar repositories and include discovery help, generated commands,
 network bytes and API quotas before deciding to change the default backend.
-The public-only memory mode still transfers whole selected files and loses
-its index when the process exits. Use `wit session` to keep it for follow-up reads.
+The public-only memory mode can transfer whole files for text searches
+and loses its index when the process exits. Use `wit session` to keep it for follow-up reads.
