@@ -67,6 +67,29 @@ batches of up to 32 files. A missing, truncated or mismatched batch item
 is fetched by its pinned blob ID over REST. The REST fallback runs at most
 four concurrent reads in deterministic path order. A failed read such as a
 rate limit aborts the search. Binary and oversized files are skipped.
+
+### Large text files
+
+A native memory search can scan a single named file up to 16 MiB. The
+path must resolve to a regular file at the selected commit. Symlinks use
+their destination. Broader CLI searches keep the 1 MiB scan limit and
+MCP text scans keep 4 MiB, even when a glob leaves just one file.
+Syntax operations retain their parser limits.
+
+For indexed blobs over 1 MiB within the caller’s limit, the native client
+requests [raw Git blob bytes](https://docs.github.com/en/rest/git/blobs#get-a-blob)
+by object ID. It checks the response type and pinned size, with a ceiling
+of 16 MiB per raw body. A full search needs the whole file. Named CLI
+ranges and MCP read pages can stop once their last required LF arrives,
+including a page’s lookahead. A line without a final LF needs EOF.
+Only the consumed prefix is checked for UTF-8 and NUL bytes on early
+return. Early termination does not guarantee a particular network saving.
+
+The 8 MiB cache budget applies to retained data. A read can use a
+larger temporary buffer. Prefixes and blobs above the cache budget
+never replace cache entries. The WebAssembly host does not need a new
+transport.
+
 Anonymous and enterprise clients use REST. WASM retains the recursive open. A CLI `cache` invocation prints a commit pin for subsequent
 `--ref` calls. Nothing persists between memory-mode CLI processes.
 

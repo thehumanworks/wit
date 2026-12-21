@@ -22,7 +22,7 @@ Options:
   -T, --show-tabs              Display TAB characters as ^I
   -A, --show-all               Equivalent to -ET (show ends and tabs)
       --full                   Disable the output line limit (default 500)
-  -L, --lines <START-END>      Read one inclusive range (also START,END or START-)
+  -L, --lines <START-END>      Read one inclusive range (also START,END or START-). Memory mode supports files up to 16 MiB
       --backend <disk|memory>  Snapshot backend: disk (default; local bare-repo cache filled from the shared cloud pack cache, else a GitHub clone) or memory (GitHub API into RAM, no disk writes). Overrides WIT_SNAPSHOT_BACKEND
   -h, --help                   Print help
 

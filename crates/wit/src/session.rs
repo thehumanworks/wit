@@ -337,6 +337,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_large_file_in_session_keeps_complete_reads_separate_from_prefixes() {
+        let server = MockServer::start().await;
+        let oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let data = format!("first\nsecond\nthird\n{}\nlast\n", "_".repeat(1 << 20));
+        let snap = wit_snapshot::snapshot_from_tree_json(
+            Arc::new(ReqwestGitHubClient::new(server.uri(), None).unwrap()),
+            REPO,
+            "main",
+            PIN,
+            "tree",
+            &json!({"tree":[
+                {"type":"blob","path":"data.txt","sha":oid,"size":data.len()},
+                {"type":"blob","mode":"120000","path":"alias","sha":"link","size":8}
+            ]})
+            .to_string(),
+            Default::default(),
+        )
+        .unwrap();
+        snap.preload_blob("link", b"data.txt".to_vec()).unwrap();
+        Mock::given(path(format!("/repos/{REPO}/git/blobs/{oid}")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(data))
+            .expect(4) // head, cat, one batched prefix, then rg caches the full file for tail
+            .mount(&server)
+            .await;
+        let commands = "head -n 1 data.txt\ncat --lines 2 data.txt\ncat --ranges alias:1 data.txt:3\nrg last data.txt\ntail -n 1 data.txt\n";
+        run_commands(
+            commands.as_bytes(),
+            REPO,
+            PIN,
+            &[],
+            Memory::Pinned(Arc::new(MemoryPin::from_snapshot(snap))),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn scoped_commands_read_one_tree_and_download_the_blob_once() {
         let server = MockServer::start().await;
         let file = "def answer():\n    return 42\n";

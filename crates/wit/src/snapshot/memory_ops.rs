@@ -73,11 +73,18 @@ pub async fn grep_memory_with_report<C: GitHubHttpClient + 'static>(
             && !ignore_matcher.is_ignored(&entry.path)
     });
     if opts.max_count != Some(0) {
+        let file = opts
+            .paths
+            .first()
+            .and_then(|p| snap.entry(p))
+            .is_some_and(|e| e.kind == EntryKind::File);
+        let limit =
+            wit_contracts::cache::text_limit(opts.paths.len(), file, snap.limits().max_blob_bytes);
         scan_text(
             snap,
             entries,
             usize::MAX,
-            snap.limits().max_blob_bytes,
+            limit,
             opts.go_target,
             report,
             |path, _, text, _| {
@@ -136,6 +143,14 @@ pub async fn read_memory_text<C: GitHubHttpClient + 'static>(
             Err(missing_path(snap, &normalized, false))
         }
         Err(wit_snapshot::SnapshotError::NotAFile(_)) => anyhow::bail!("Not a file: {path}"),
+        Err(err @ wit_snapshot::SnapshotError::OversizedBlob(_))
+            if snap
+                .entry(path)
+                .and_then(|e| e.size)
+                .is_some_and(|n| n <= wit_contracts::cache::NAMED_TEXT_BYTES) =>
+        {
+            anyhow::bail!("{err}. Use wit cat --lines START-END or wit rg with this file path")
+        }
         Err(err) => Err(err.into()),
     }
 }
@@ -484,6 +499,54 @@ mod tests {
                 .ignore(ignore.clone());
             assert!(grep_memory_snapshot(&snap, "test", &opts).await.is_err());
             assert!(read_memory_text(&snap, "Makefile", &ignore).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn named_large_file_search_is_opted_into_by_path_not_matching_tree_size() {
+        let file = "src/source.txt";
+        let body = format!("{}\nneedle\n", "x".repeat(1 << 20));
+        let snap = snapshot_from_tree_json(
+            Arc::new(ReqwestGitHubClient::new("http://127.0.0.1:9", None).unwrap()),
+            "o/r",
+            "main",
+            "abc",
+            "tree",
+            &serde_json::json!({"tree":[
+                {"type":"tree","path":"src","sha":"directory"},
+                {"type":"blob","path":file,"sha":"large","size":body.len()},
+                {"type":"blob","path":"alias","mode":"120000","sha":"link","size":file.len()}
+            ]})
+            .to_string(),
+            Default::default(),
+        )
+        .unwrap();
+        snap.preload_blob("large", body.into_bytes()).unwrap();
+        snap.preload_blob("link", file.as_bytes().to_vec()).unwrap();
+        for (paths, expected) in [
+            (vec![], false),
+            (vec!["src".into()], false),
+            (vec!["src".into(), file.into()], false),
+            (vec![file.into()], true),
+            (vec!["alias".into()], true),
+        ] {
+            let mut report = ScanReport::new(true);
+            let opts = GrepOptions::new().paths(paths);
+            let hits = grep_memory_with_report(&snap, "needle", &opts, &mut report)
+                .await
+                .unwrap();
+            let GrepResult::Matches(items) = hits else {
+                panic!()
+            };
+            let coverage = report.coverage(false, items.len());
+            assert_eq!(coverage.complete, expected, "{:?}", opts.paths);
+            if expected {
+                assert_eq!(items.len(), 1);
+                assert_eq!((items[0].path.as_str(), items[0].line_number), (file, 2));
+            } else {
+                assert!(items.is_empty());
+                assert_eq!(coverage.oversized, 1);
+            }
         }
     }
 

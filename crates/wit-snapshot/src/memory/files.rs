@@ -431,6 +431,11 @@ impl<C: GitHubHttpClient + 'static> MemorySnapshot<C> {
                 .map_err(|_| SnapshotError::Other("blob cache lock poisoned".into()))?;
             entries
                 .iter()
+                .filter(|entry| {
+                    entry
+                        .size
+                        .is_none_or(|size| size <= self.limits.max_blob_bytes)
+                })
                 .filter(|entry| !cache.entries.contains_key(&entry.sha))
                 .take(32)
                 .map(|entry| entry.path.clone())

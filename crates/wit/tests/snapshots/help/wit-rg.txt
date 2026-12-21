@@ -66,7 +66,7 @@ Options:
   -h, --help
           Print help
 
-Paths restrict the search to files or directories. Use --files to list paths without reading file bodies or -l to list files containing a match. Line numbers are on by default.
+Paths restrict the search to files or directories. In memory mode, pass one file to search up to 16 MiB. Broader scans skip files above 1 MiB. Use --files to list paths without reading file bodies or -l to list files containing a match. Line numbers are on by default.
 
 Examples:
   wit rg --go-target linux/amd64 openFileNolog golang/go src/os

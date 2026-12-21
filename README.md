@@ -243,6 +243,10 @@ order. The default page holds up to 20 hits with two context lines.
 - `wit_search_code` and `wit_context` mark cuts on long lines with `[…]`.
   Use `wit_read` for original source. An explicit symlink path returns
   the destination's path, blob and line numbers.
+- When a scan skips a large file, pass its exact path as `path_prefix`
+  to `wit_search_code`. That single file can be up to 16 MiB, as can
+  `wit_read` input. A directory or glob still has a 4 MiB per-file limit.
+  Response budgets, pagination and syntax parsing limits stay the same.
 - `coverage.query_status` follows input order for multi-query searches.
   `matched` means a hit appeared on this or a previous page. `pending`
   means its first hit is still ahead. `no_match` means a complete scan
@@ -631,11 +635,26 @@ GraphQL request. Searches can batch up to 32 selected files at a time.
 For a single directory, Wit can read the subtree directly even when GitHub
 truncates the repository-wide tree. Pass the directory as a positional
 path for this optimization. Missing or incomplete batches fall back to REST.
-Anonymous and enterprise reads use REST. Memory scans skip binary and oversized files
-(1 MiB per file) and fail on unreadable API results. Narrow paths and
-globs to reduce transfers. The memory backend still downloads entire
-selected files before slicing them. Use `wit session` to share the index
-and cached files across reads in the same process.
+Anonymous and enterprise reads use REST. Broad CLI memory scans skip
+binary files and files over 1 MiB. Use `--show-skipped` to locate gaps.
+
+If you know the file, name it directly. For example, these commands
+find and read the [SQLite version bundled with Node.js](https://github.com/nodejs/node/blob/191b8584e245a1badb02842c258e7c86a099cfe0/deps/sqlite/sqlite3.c#L470)
+without cloning Node.js.
+
+```bash
+rev=191b8584e245a1badb02842c258e7c86a099cfe0
+wit rg --backend memory --ref "$rev" -m 1 '^#define SQLITE_VERSION ' nodejs/node deps/sqlite/sqlite3.c
+wit cat --backend memory --ref "$rev" -n --lines 470 nodejs/node deps/sqlite/sqlite3.c
+```
+
+In memory mode, `rg` with one file, `cat --lines`, `cat --ranges`,
+`cat --full`, `head` and `tail` accept text files up to 16 MiB each.
+The same applies in `wit session`. Plain `cat`, `sed`, syntax searches,
+`--pair-tests` and broader CLI searches keep their previous limits.
+Finite line reads can stop after the requested line. A search or tail
+can transfer the full file. Only complete blobs that fit the 8 MiB
+cache can be reused. A later read may fetch the same file again.
 
 Memory covers `tree` / `ls` / `cat` / `rg` / `sed` / `head` / `tail` / `ast` (including `--ref`, `--ignore`, `-l`, and `-n` where those flags apply). `wit cache --backend memory` resolves the commit to reuse via `--ref` instead of cloning. `wit branches --backend memory` lists branches via the GitHub API. `wit search` always uses the GitHub REST API and never needs the disk cache.
 
@@ -726,10 +745,10 @@ through the end. An end past EOF clips to the last line. If a file is
 unreadable or a range starts past EOF, the batch fails without printing
 partial source. The default 500-line budget covers the whole batch,
 including repeated lines. Narrow it, pass `--full` or set
-`WIT_CAT_MAX_LINES` (0 disables the limit). This controls output. GitHub
-still transfers the selected files in full. Authenticated GitHub.com reads
-group up to eight files per request and pin subsequent groups to the same
-commit. See the [range benchmark](benchmarks/navigation/README.md#follow-up-reading-several-locations-at-once).
+`WIT_CAT_MAX_LINES` (0 disables the limit). This controls output.
+Authenticated GitHub.com reads group up to eight paths at a time and
+pin subsequent groups to the same commit. For a large file Wit can stop
+at the last requested line across the group. See the [range benchmark](benchmarks/navigation/README.md#follow-up-reading-several-locations-at-once).
 
 For one file, use `cat -n --lines START-END` or omit `--lines` for the file
 itself. Single-file reads preserve line endings, including a missing final

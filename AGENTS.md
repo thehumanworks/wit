@@ -23,6 +23,7 @@ This is a Cargo workspace with several crates:
 - `src/memory.rs`: `MemoryBackend<C: GitHubHttpClient>` — sole no-FS snapshot impl (`open` / `list` / `tree` / `read`).
 - `src/memory/browse.rs` (native HTTP) pins a commit and caches bounded shallow directories for the CLI and MCP. Never publish a listing as a complete scan index.
 - `src/memory/browse/locate.rs` takes only path hints from GitHub code search. Check the committed file and keep candidate coverage incomplete. `src/memory/links.rs` and the disk backend use `src/symlink.rs` to follow explicit paths inside the pinned tree.
+- `src/memory/raw.rs` reads large blobs by pinned object ID. A finite range may stop at LF. Never cache a prefix or expand broad scan limits based on a filter match.
 - `src/memory/files.rs` (native HTTP) batches explicit CLI reads and filtered scans through GitHub.com GraphQL when authenticated. Use `open_index` for metadata-only reads. A scoped snapshot covers only the requested paths and descendants.
 - `src/fetch.rs` + `src/wasm_abi.rs` (wasm32 only): `FetchGitHubClient` via host `http_get`; exports `open` / `list` / `read` + typed errors.
 - Native `ReqwestGitHubClient` stays behind the `http` feature; wasm32 builds use `--no-default-features` (no reqwest).

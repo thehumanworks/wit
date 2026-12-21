@@ -851,8 +851,15 @@ async fn read_memory_snapshot_window(
         return Err(format!("path is a directory, not a file: {path}"));
     }
     context.check()?;
+    // Include the lookahead used to set has_more. Do not request
+    // another line beyond an explicit inclusive end.
+    let through = wit_contracts::lines::advance(
+        (requested_start - 1).saturating_add(offset),
+        limit,
+        requested_end.unwrap_or(usize::MAX),
+    );
     let text = context
-        .wait(memory.blob_text_by_sha(&entry.sha, 16 * 1024 * 1024))
+        .wait(memory.source_for_lines(path, through))
         .await?
         .map_err(snapshot_error)?;
     context.check()?;
@@ -988,6 +995,7 @@ fn path_has_prefix(path: &str, prefix: &str) -> bool {
 }
 
 struct SearchPathFilters {
+    text_search: bool,
     go_target: Option<GoTarget>,
     includes: Option<GlobSet>,
     prefix: String,
@@ -1012,7 +1020,12 @@ fn read_snapshot_window(
         &["rev-parse", &format!("HEAD:{path}")],
         "resolve file blob",
     )?;
-    let text = blob_text(context, snapshot, &oid, 16 * 1024 * 1024)?;
+    let text = blob_text(
+        context,
+        snapshot,
+        &oid,
+        wit_contracts::cache::NAMED_TEXT_BYTES as usize,
+    )?;
     let lines = text.lines().collect::<Vec<_>>();
     let (start, stop) = wit_contracts::lines::read_page(
         lines.len(),
@@ -4015,6 +4028,7 @@ impl WitOperations {
             .resolved_path(context, &path_prefix, excludes.as_ref())
             .await?;
         let filters = SearchPathFilters {
+            text_search: true,
             go_target,
             includes: globs,
             prefix: path_prefix,
@@ -4138,6 +4152,7 @@ impl WitOperations {
         )?;
         let max_bytes = validate_budget(args.max_bytes)?;
         let filters = SearchPathFilters {
+            text_search: false,
             go_target,
             includes,
             prefix: path_prefix.clone(),
@@ -4526,6 +4541,7 @@ impl WitOperations {
         )?;
         let snapshot = snapshot.load(context, View::Index("")).await?;
         let filters = SearchPathFilters {
+            text_search: false,
             go_target: None,
             includes: globs,
             prefix: String::new(),

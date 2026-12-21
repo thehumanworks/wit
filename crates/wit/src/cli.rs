@@ -265,7 +265,7 @@ enum Commands {
         #[arg(long = "full")]
         full: bool,
 
-        /// Read one inclusive range (also START,END or START-)
+        /// Read one inclusive range (also START,END or START-). Memory mode supports files up to 16 MiB
         #[arg(short = 'L', long = "lines", value_name = "START-END", value_parser = parse_line_range)]
         lines: Option<(usize, usize)>,
 
@@ -277,7 +277,7 @@ enum Commands {
         visible_alias = "grep",
         about = "Search file contents",
         override_usage = "wit rg [OPTIONS] <PATTERN> [REPO] [PATH]...\n       wit rg --files [OPTIONS] [REPO] [PATH]...",
-        after_help = "Paths restrict the search to files or directories. Use --files to list paths without reading file bodies or -l to list files containing a match. Line numbers are on by default.\n\nExamples:\n  wit rg --go-target linux/amd64 openFileNolog golang/go src/os\n  wit rg --pair-tests TRAP_HTTP_EXCEPTIONS pallets/flask src tests\n  wit rg --files -g '*.rs' owner/repo src\n  wit rg --heading -C 3 'fn render' owner/repo src tests\n  wit rg -l 'struct.*Frame' -r ratatui/ratatui\n  wit rg 'Hello' octocat/Hello-World --backend memory"
+        after_help = "Paths restrict the search to files or directories. In memory mode, pass one file to search up to 16 MiB. Broader scans skip files above 1 MiB. Use --files to list paths without reading file bodies or -l to list files containing a match. Line numbers are on by default.\n\nExamples:\n  wit rg --go-target linux/amd64 openFileNolog golang/go src/os\n  wit rg --pair-tests TRAP_HTTP_EXCEPTIONS pallets/flask src tests\n  wit rg --files -g '*.rs' owner/repo src\n  wit rg --heading -C 3 'fn render' owner/repo src tests\n  wit rg -l 'struct.*Frame' -r ratatui/ratatui\n  wit rg 'Hello' octocat/Hello-World --backend memory"
     )]
     Rg {
         /// Regex pattern to search for (omit with --files)
@@ -1231,6 +1231,7 @@ async fn memory_file(
     reference: Option<&str>,
     path: &str,
     ignore: &[String],
+    through: Option<usize>,
 ) -> anyhow::Result<String> {
     let ignore = IgnoreMatcher::new(ignore)?;
     if ignore.is_ignored(&wit_snapshot::normalize_repo_path(path)) {
@@ -1240,7 +1241,10 @@ async fn memory_file(
         .open(repo, reference, &[path.to_owned()], false)
         .await?;
     let path = memory_path(&snap, path, &ignore).await?;
-    read_memory_text(&snap, &path, &[]).await
+    match through {
+        Some(line) => Ok(snap.source_for_lines(&path, line).await?),
+        None => read_memory_text(&snap, &path, &[]).await,
+    }
 }
 
 fn print_snippets(items: Vec<Snippet>, full_lines: bool) {
@@ -2292,7 +2296,23 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     disk_file(&repository, &path, &ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
-                    memory_file(memory, &repo, branch.as_deref(), &path, &ignore_patterns).await?
+                    // A continuation hint needs the real file length.
+                    // A finite range fitting the output budget can stop at its last LF.
+                    let through = match lines {
+                        Some((first, last)) if limit == 0 || last - first < limit => Some(last),
+                        Some(_) => Some(usize::MAX),
+                        None if full => Some(usize::MAX),
+                        None => None,
+                    };
+                    memory_file(
+                        memory,
+                        &repo,
+                        branch.as_deref(),
+                        &path,
+                        &ignore_patterns,
+                        through,
+                    )
+                    .await?
                 }
             };
 
@@ -2552,7 +2572,7 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                             let content = match &source {
                                 ScanSource::Disk(repository) => read_file(repository, file).ok(),
                                 ScanSource::Memory(snap) => {
-                                    read_memory_text(snap, file, &[]).await.ok()
+                                    snap.source_for_lines(file, usize::MAX).await.ok()
                                 }
                             };
                             lengths.push(content.map(|text| text.lines().count()));
@@ -2599,7 +2619,15 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     disk_file(&repository, &path, &ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
-                    memory_file(memory, &repo, branch.as_deref(), &path, &ignore_patterns).await?
+                    memory_file(
+                        memory,
+                        &repo,
+                        branch.as_deref(),
+                        &path,
+                        &ignore_patterns,
+                        Some(lines),
+                    )
+                    .await?
                 }
             };
             print!("{}", preview_text(&content, lines, false, None, number));
@@ -2648,6 +2676,7 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                         branch.as_deref(),
                         &path,
                         &effective_ignore_patterns,
+                        None,
                     )
                     .await?
                 }
@@ -2686,7 +2715,15 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     disk_file(&repository, &path, &ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
-                    memory_file(memory, &repo, branch.as_deref(), &path, &ignore_patterns).await?
+                    memory_file(
+                        memory,
+                        &repo,
+                        branch.as_deref(),
+                        &path,
+                        &ignore_patterns,
+                        Some(usize::MAX),
+                    )
+                    .await?
                 }
             };
             print!("{}", preview_text(&content, lines, true, from_line, number));
