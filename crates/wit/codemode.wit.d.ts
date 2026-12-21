@@ -22,7 +22,7 @@ export type CompactReadTextPage = { api_version: string; blob_sha?: string | nul
 
 export type ContextItem = { blob_sha: string; commit_sha: string; end_line: number; lines: Array<SourceLine>; path: string; queries: Array<string>; ranking_reasons: Array<string>; repo: string; score: number; snapshot_id: string; start_line: number };
 
-export type Coverage = { binary: number; complete: boolean; file_limit_reached?: boolean; oversized: number; paths_truncated?: boolean; query_status?: Array<QueryStatus>; skipped_files: number; skipped_paths?: Array<SkippedPath>; unknown_build?: number };
+export type Coverage = { binary: number; candidates_only?: boolean; complete: boolean; file_limit_reached?: boolean; oversized: number; paths_truncated?: boolean; query_status?: Array<QueryStatus>; skipped_files: number; skipped_paths?: Array<SkippedPath>; unknown_build?: number };
 
 export type Evidence = { consumer: string; line: number; lockfile: string; manifest?: string | null; package: string; source_root?: string | null; version: string };
 
@@ -109,13 +109,13 @@ export interface WitCodeModeApi {
   /** List bounded repository structure from a snapshot with explicit depth; use format: 'paths' for a compact paths-only result */
   list(arguments: ListInput & { format: "paths" }): Promise<CompactListPage>;
   list(arguments: ListInput & { format?: "structured" }): Promise<StructuredListPage>;
-  /** Search regexes, first hit per term before repeats. Check coverage before concluding absence. Narrow with path_prefix, glob/globs or exclude. */
+  /** Search regexes, first hit per term before repeats. […] marks cuts on long lines. Narrow with path_prefix or globs. Check coverage before concluding absence. */
   searchCode(arguments: SearchCodeInput): Promise<SearchCodeResult>;
-  /** Read a one-based inclusive line range of one file */
+  /** Read original lines by one-based inclusive range. In-repo links cite the destination. */
   read(arguments: ReadInput & { format: "structured" }): Promise<StructuredReadPage>;
   read(arguments: ReadInput & { format: "lines" }): Promise<CompactReadLinesPage>;
   read(arguments: ReadInput & { format?: "text" }): Promise<CompactReadTextPage>;
-  /** Structural search on a snapshot via tree-sitter: mode 'symbols' (default) returns definitions with exact ranges or traces a Python export. Mode 'query' runs a raw query. */
+  /** Find definition ranges by name, trace a Python export or run a tree-sitter query. For ^name$ without path, check coverage.candidates_only before inferring absence. */
   ast(arguments: AstInput): Promise<AstResult>;
   /** Rank source snippets across files. Use pair_tests for one identifier and its test, or traceback for Python crash frames. */
   context(arguments: ContextInput): Promise<ContextResult>;

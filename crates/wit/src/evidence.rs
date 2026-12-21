@@ -1,6 +1,7 @@
 //! Source excerpts shared by CLI and MCP. These static matches need
 //! inspection before drawing conclusions about runtime behavior.
 use crate::ast::{AstLanguage, Functions};
+use crate::excerpt;
 use regex::Regex;
 use tree_sitter::{Point, Tree};
 use wit_contracts::navigation::{Role, evidence};
@@ -12,6 +13,9 @@ pub struct Snippet {
     pub start: usize,
     pub lines: Vec<String>,
     pub label: String,
+    // Snippet-relative row and byte range of the selected AST reference.
+    // A string or comment on the same line can mention the term first.
+    hit: Option<(usize, (usize, usize))>,
 }
 
 impl Snippet {
@@ -29,7 +33,29 @@ impl Snippet {
             start: lo + 1,
             lines: lines[lo..hi].iter().map(|s| s.to_string()).collect(),
             label,
+            hit: None,
         }
+    }
+
+    pub(crate) fn anchor(&self, i: usize) -> Option<(usize, usize)> {
+        self.hit.filter(|(row, _)| *row == i).map(|(_, hit)| hit)
+    }
+
+    pub fn display_lines(
+        &self,
+        full_lines: bool,
+    ) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+        self.lines.iter().enumerate().map(move |(i, line)| {
+            if full_lines || line.len() <= excerpt::WIDTH {
+                std::borrow::Cow::Borrowed(line.as_str())
+            } else {
+                std::borrow::Cow::Owned(excerpt::render(
+                    line.as_bytes(),
+                    self.anchor(i).as_slice(),
+                    excerpt::WIDTH,
+                ))
+            }
+        })
     }
 
     pub fn end(&self) -> usize {
@@ -187,10 +213,9 @@ impl Pair {
             {
                 label.push_str(&format!(", truncated from {}-{}", f.start_line, f.end_line));
             }
-            self.best[slot] = Some(Candidate {
-                rank,
-                snippet: Snippet::new(path, oid, &lines, range, label),
-            });
+            let mut snippet = Snippet::new(path, oid, &lines, range, label);
+            snippet.hit = Some((index - range.0, (hit.start(), hit.end())));
+            self.best[slot] = Some(Candidate { rank, snippet });
         }
     }
 

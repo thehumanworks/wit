@@ -11,13 +11,13 @@ pub use branches::list_remote_branches_api;
 
 pub use memory_ops::{
     ensure_memory_paths_exist, filter_ignored_paths, grep_memory_snapshot, grep_memory_with_report,
-    head_from_text, preview_text, read_memory_text, tail_from_text, walk_memory_text_blobs,
-    walk_memory_text_blobs_filtered, walk_memory_with_report,
+    head_from_text, memory_path_filter, preview_text, read_memory_text, tail_from_text,
+    walk_memory_text_blobs, walk_memory_text_blobs_filtered, walk_memory_with_report,
 };
 
 use crate::gitops::ops::{
-    CacheAcquisitionMode, CacheBranchSelection, FileMetadata, cache_github_repo, list_dir,
-    read_file, tree_text_with_ignore,
+    CacheAcquisitionMode, CacheBranchSelection, FileMetadata, IgnoreMatcher, cache_github_repo,
+    list_dir, read_file, tree_text_with_ignore,
 };
 use gix::Repository;
 use gix::bstr::ByteSlice;
@@ -114,7 +114,7 @@ impl RepoSnapshot for DiskSnapshot {
     }
 
     fn list(&self, path: Option<&str>) -> SnapshotResult<Vec<DirEntry>> {
-        let base = normalize_repo_path(path.unwrap_or(""));
+        let base = self.directory(path)?;
         let entries = list_dir(
             &self.repo,
             if base.is_empty() { None } else { Some(&base) },
@@ -134,7 +134,7 @@ impl RepoSnapshot for DiskSnapshot {
     }
 
     fn tree(&self, path: Option<&str>) -> SnapshotResult<TreeView> {
-        let base = normalize_repo_path(path.unwrap_or(""));
+        let base = self.directory(path)?;
         let text = tree_text_with_ignore(
             &self.repo,
             if base.is_empty() {
@@ -172,6 +172,13 @@ impl RepoSnapshot for DiskSnapshot {
 }
 
 impl DiskSnapshot {
+    fn directory(&self, path: Option<&str>) -> SnapshotResult<String> {
+        let base = normalize_repo_path(path.unwrap_or(""));
+        let ignore = IgnoreMatcher::new(&[]).map_err(|e| SnapshotError::Other(e.to_string()))?;
+        crate::gitops::links::resolve_path(&self.repo, &base, &ignore, true)
+            .map_err(|e| map_path_err(&base, e))
+    }
+
     fn read_sync(&self, path: &str) -> SnapshotResult<FileContent> {
         let path = normalize_repo_path(path);
         if path.is_empty() {
@@ -179,27 +186,24 @@ impl DiskSnapshot {
                 "path must identify a file".to_string(),
             ));
         }
-        let content = read_file(&self.repo, &path).map_err(|err| {
-            let message = err.to_string();
-            if message.contains("File not found") || message.contains("not found") {
-                SnapshotError::MissingPath(path.clone())
-            } else if message.to_ascii_lowercase().contains("utf") || message.contains("not valid")
-            {
-                SnapshotError::BinaryFile(path.clone())
-            } else {
-                SnapshotError::Other(message)
-            }
-        })?;
-        if content.as_bytes().contains(&0) {
-            return Err(SnapshotError::BinaryFile(path));
+        let ignore = IgnoreMatcher::new(&[]).map_err(|e| SnapshotError::Other(e.to_string()))?;
+        let content =
+            crate::gitops::links::read_file_at(&self.repo, &path, &ignore).map_err(|err| {
+                let message = err.to_string();
+                if message.contains("File not found") || message.contains("not found") {
+                    SnapshotError::MissingPath(path.clone())
+                } else if message.to_ascii_lowercase().contains("utf")
+                    || message.contains("not valid")
+                {
+                    SnapshotError::BinaryFile(path.clone())
+                } else {
+                    SnapshotError::Other(message)
+                }
+            })?;
+        if content.is_binary {
+            return Err(SnapshotError::BinaryFile(content.path));
         }
-        Ok(FileContent {
-            path: path.clone(),
-            blob_sha: lookup_blob_sha(&self.repo, &path).unwrap_or_default(),
-            size_bytes: content.len() as u64,
-            text: content,
-            is_binary: false,
-        })
+        Ok(content)
     }
 }
 
@@ -218,7 +222,11 @@ fn collect_file_paths(
     tree.traverse()
         .breadthfirst(&mut recorder)
         .map_err(|err| SnapshotError::Other(err.to_string()))?;
-    for entry in recorder.records.iter().filter(|e| e.mode.is_blob()) {
+    for entry in recorder
+        .records
+        .iter()
+        .filter(|e| e.mode.is_blob() || e.mode.is_link())
+    {
         let full_path = entry
             .filepath
             .to_str()
@@ -227,19 +235,17 @@ fn collect_file_paths(
         if wit_contracts::paths::relative(full_path.as_bytes(), base.as_bytes()).is_some() {
             out.push(TreeEntry {
                 path: full_path,
-                kind: EntryKind::File,
+                kind: if entry.mode.is_link() {
+                    EntryKind::Symlink
+                } else {
+                    EntryKind::File
+                },
                 blob_sha: Some(entry.oid.to_string()),
                 size_bytes: None,
             });
         }
     }
     Ok(())
-}
-
-fn lookup_blob_sha(repo: &Repository, path: &str) -> Option<String> {
-    let tree = repo.head_commit().ok()?.tree().ok()?;
-    let entry = tree.lookup_entry_by_path(path).ok()??;
-    Some(entry.oid().to_string())
 }
 
 fn map_file_metadata(base: &str, entry: FileMetadata) -> DirEntry {
@@ -250,7 +256,9 @@ fn map_file_metadata(base: &str, entry: FileMetadata) -> DirEntry {
     };
     DirEntry {
         name: entry.name,
-        kind: if entry.is_dir {
+        kind: if entry.is_symlink {
+            EntryKind::Symlink
+        } else if entry.is_dir {
             EntryKind::Dir
         } else {
             EntryKind::File
@@ -264,7 +272,9 @@ fn map_file_metadata(base: &str, entry: FileMetadata) -> DirEntry {
 
 fn map_path_err(path: &str, err: anyhow::Error) -> SnapshotError {
     let message = err.to_string();
-    if message.contains("not found") || message.contains("does not exist") {
+    if message.contains("is not a directory") {
+        SnapshotError::NotAFile(path.to_string())
+    } else if message.contains("not found") || message.contains("does not exist") {
         SnapshotError::MissingPath(path.to_string())
     } else {
         SnapshotError::Other(message)

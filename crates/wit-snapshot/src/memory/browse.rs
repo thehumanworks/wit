@@ -5,6 +5,9 @@ use super::*;
 use std::sync::OnceLock;
 use wit_contracts::navigation::descend;
 
+mod locate;
+pub use locate::SymbolIndex;
+
 type Directory = BTreeMap<String, TreeNode>;
 
 #[derive(Default)]
@@ -22,6 +25,7 @@ pub struct MemoryPin<C> {
     directories: Mutex<Directories>,
     blobs: Arc<Mutex<BlobCache>>,
     full: OnceLock<Arc<MemorySnapshot<C>>>,
+    hints: Option<locate::Hints>,
 }
 
 fn directory(entries: Vec<GitTreeEntry>, strict_oid: bool) -> SnapshotResult<Directory> {
@@ -30,6 +34,7 @@ fn directory(entries: Vec<GitTreeEntry>, strict_oid: bool) -> SnapshotResult<Dir
         || SnapshotError::Other("incomplete listing: invalid GitHub directory entry".into());
     for entry in entries {
         let kind = match entry.type_.as_str() {
+            "blob" if is_link(&entry.mode) => EntryKind::Symlink,
             "blob" => EntryKind::File,
             "tree" => EntryKind::Dir,
             "commit" => EntryKind::Submodule,
@@ -95,6 +100,9 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             && let Some(commit) = files::checked_commit(&body, reference, repo)?
         {
             let mut pin = self.resolved_pin(files::provenance(commit, repo, reference));
+            pin.hints = Some(locate::Hints::new(
+                body["data"]["repository"]["diskUsage"].as_u64(),
+            ));
             let object = if path.is_empty() {
                 &commit["tree"]
             } else {
@@ -118,7 +126,10 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             }
             return Ok(pin);
         }
-        Ok(self.resolved_pin(self.resolve(repo, branch).await?))
+        let (provenance, size) = self.resolve(repo, branch).await?;
+        let mut pin = self.resolved_pin(provenance);
+        pin.hints = Some(locate::Hints::new(size));
+        Ok(pin)
     }
 
     pub(super) fn resolved_pin(&self, provenance: SnapshotProvenance) -> MemoryPin<C> {
@@ -132,6 +143,7 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             directories: Mutex::default(),
             blobs: Arc::new(Mutex::new(BlobCache::new(self.limits.memory_budget_bytes))),
             full: OnceLock::new(),
+            hints: None,
         }
     }
 }
@@ -150,6 +162,7 @@ impl<C: GitHubHttpClient + 'static> MemoryPin<C> {
             directories: Mutex::default(),
             blobs: snapshot.blobs.clone(),
             full: OnceLock::from(Arc::new(snapshot)),
+            hints: None,
         }
     }
 
@@ -163,6 +176,8 @@ impl<C: GitHubHttpClient + 'static> MemoryPin<C> {
             limits: self.backend.limits.clone(),
             provenance: self.provenance.clone(),
             nodes,
+            followed: BTreeMap::new(),
+            scope: None,
             blobs: self.blobs.clone(),
         }
     }
@@ -238,6 +253,34 @@ impl<C: GitHubHttpClient + 'static> MemoryPin<C> {
         Ok(node)
     }
 
+    /// Most explicit paths need only the normal tree lookup. A link at
+    /// any component requires walking from the same pinned root again.
+    async fn prepare(
+        &self,
+        view: &mut MemorySnapshot<C>,
+        path: String,
+    ) -> SnapshotResult<(String, TreeNode)> {
+        let direct = match view.nodes.get(&path) {
+            Some(node) => Ok(node.clone()),
+            None => self.lookup(&path).await,
+        };
+        match direct {
+            Ok(node) if node.kind == EntryKind::Symlink => {}
+            Err(SnapshotError::MissingPath(_)) => {}
+            other => return Ok((path, other?)),
+        }
+        let destination = view
+            .trace(&path, |part| async move { self.lookup(&part).await })
+            .await?;
+        let resolved = destination.path.clone();
+        let node = match view.nodes.get(&resolved) {
+            Some(node) => node.clone(),
+            None => self.lookup(&resolved).await?,
+        };
+        view.followed.insert(path, destination);
+        Ok((resolved, node))
+    }
+
     fn check_count(&self, count: usize) -> SnapshotResult<()> {
         if count > self.backend.limits.max_tree_entries {
             return Err(SnapshotError::OversizedTree(
@@ -259,12 +302,11 @@ impl<C: GitHubHttpClient + 'static> MemoryPin<C> {
         if let Some(index) = self.full.get() {
             return Ok(index.clone());
         }
-        let base = normalize_repo_path(path);
-        let root = self.lookup(&base).await?;
+        let mut view = self.view(Directory::new());
+        let (base, root) = self.prepare(&mut view, normalize_repo_path(path)).await?;
         if root.kind != EntryKind::Dir {
             return Err(SnapshotError::Other(format!("{base} is not a directory")));
         }
-        let mut nodes = Directory::new();
         let mut pending = BTreeMap::from([(base.clone(), (root, 0usize))]);
         let mut seen = 0;
         while let Some((path, (node, level))) = pending.pop_first() {
@@ -288,13 +330,13 @@ impl<C: GitHubHttpClient + 'static> MemoryPin<C> {
                 self.check_count(seen.saturating_add(pending.len()))?;
             }
             if !path.is_empty() {
-                nodes.insert(path, node);
+                view.nodes.insert(path, node);
             }
             if seen >= limit {
                 break;
             }
         }
-        Ok(Arc::new(self.view(nodes)))
+        Ok(Arc::new(view))
     }
 
     /// Files need only their ancestor directories. A directory scan loads
@@ -318,23 +360,40 @@ impl<C: GitHubHttpClient + 'static> MemoryPin<C> {
     }
 
     pub(super) async fn select(&self, paths: Vec<String>) -> SnapshotResult<MemorySnapshot<C>> {
-        let mut nodes = Directory::new();
-        for path in paths {
-            if nodes.contains_key(&path) {
+        let mut view = self.view(Directory::new());
+        self.extend(&mut view, paths).await?;
+        Ok(view)
+    }
+
+    pub(super) async fn extend(
+        &self,
+        view: &mut MemorySnapshot<C>,
+        paths: Vec<String>,
+    ) -> SnapshotResult<()> {
+        for requested in paths {
+            if view.followed.contains_key(&requested) {
                 continue;
             }
-            let node = self.lookup(&path).await?;
+            let (path, node) = self.prepare(view, requested).await?;
+            if view.nodes.contains_key(&path) {
+                continue;
+            }
             if node.kind == EntryKind::Dir {
                 let tree = self
                     .backend
                     .open_tree(self.provenance.clone(), Some((&path, &node.sha)))
                     .await?;
-                nodes.extend(tree.nodes);
+                // An implied ancestor is not evidence that its entire tree
+                // was indexed. A later link can select that parent.
+                view.nodes
+                    .extend(tree.nodes.into_iter().filter(|(name, _)| {
+                        wit_contracts::paths::relative(name.as_bytes(), path.as_bytes()).is_some()
+                    }));
             } else {
-                nodes.insert(path, node);
+                view.nodes.insert(path, node);
             }
-            self.check_count(nodes.len())?;
+            self.check_count(view.nodes.len())?;
         }
-        Ok(self.view(nodes))
+        Ok(())
     }
 }

@@ -54,6 +54,43 @@ pub fn keep(any_kind: bool, kind_matched: bool, name_matched: Option<bool>) -> (
     }
 }
 
+pub open spec fn identifier_byte(c: u8, first: bool) -> bool {
+    65 <= c <= 90 || 97 <= c <= 122 || c == 95 || (!first && 48 <= c <= 57)
+}
+
+/// Only a bounded, literal identifier may become a GitHub search term.
+/// Regex operators, query qualifiers and separators stay out of the request.
+#[allow(clippy::manual_is_ascii_check, reason = "Verus has no specification for ASCII predicates")]
+pub fn hint_identifier(name: &[u8]) -> (yes: bool)
+    ensures yes <==> 0 < name.len() <= 128 &&
+        forall|i: int| #![auto] 0 <= i < name.len() ==> identifier_byte(name@[i], i == 0),
+{
+    if name.is_empty() || name.len() > 128 { return false; }
+    let mut i = 0usize;
+    while i < name.len()
+        invariant
+            0 < name.len() <= 128, i <= name.len(),
+            forall|j: int| #![auto] 0 <= j < i ==> identifier_byte(name@[j], j == 0),
+        decreases name.len() - i,
+    {
+        let c = name[i];
+        if !(matches!(c, b'A'..=b'Z' | b'a'..=b'z' | b'_') ||
+             (i > 0 && matches!(c, b'0'..=b'9'))) {
+            assert(!identifier_byte(name@[i as int], i == 0));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Scanning every candidate cannot establish absence in the snapshot.
+pub fn exhaustive(scan_complete: bool, candidates_only: bool) -> (yes: bool)
+    ensures yes <==> scan_complete && !candidates_only,
+{
+    scan_complete && !candidates_only
+}
+
 /// Equal spans are aliases, not parents. Adjacent half-open ranges are disjoint.
 pub fn encloses(parent_lo: usize, parent_hi: usize, lo: usize, hi: usize) -> (yes: bool)
     ensures yes <==> parent_lo <= lo < hi <= parent_hi && (parent_lo < lo || hi < parent_hi),

@@ -26,11 +26,38 @@ directory, following parent tree IDs over REST when needed. Listings share
 bounded directory and blob caches. A recursive search uses a separate
 index for its scope and fails if GitHub truncates that tree.
 
+### Finding definitions in large repositories
+
+For `ast symbols` and `wit_ast`, an unscoped ASCII identifier such as
+`^parse_fn_params$` or `parse_fn_params` can supply a GitHub code search
+term. The original regex still controls matches. With authentication, Wit
+can request up to 16 hints when the index is too large or the selected
+files exceed the parse limit. A reported repository size of at least
+512 MiB lets Wit try this before requesting the recursive tree. A complete
+scoped session stays within its own index.
+
+At most eight eligible paths from the same repository are looked up at
+the pinned commit, subject to `max_files`. Tree-sitter checks the source
+there. The CLI warns on stderr. MCP sets `coverage.candidates_only` and
+clears `coverage.complete`. No search hit can establish that other
+definitions are absent. A path restricts the scan to pinned files. An
+unavailable search falls back to the ordinary scan where possible.
+
+### Git links
+
+An explicit path can contain relative symbolic links. Resolve at most
+40 hops inside one Git tree and reject absolute paths, invalid targets,
+submodules and escapes. A link to an ordinary file can use a second
+`Commit.file` batch pinned to the first response's commit and root tree.
+Directory links and chains use the tree walker. Reads and matches cite
+the destination path and blob. An unscoped search visits regular files
+only, so links neither duplicate evidence nor turn link text into code.
+
 ## Scoped native CLI reads
 
 An authenticated GitHub.com CLI can resolve a public commit and fetch up to
 eight explicit files with `Commit.file`. `open_index` omits file text, so
-`rg --files` only needs metadata. For a single nested directory the CLI
+`rg --files` only needs metadata and any explicitly selected link targets. For a single nested directory the CLI
 requests its recursive subtree and restores the path prefix. Its provenance
 keeps the original commit and root tree IDs. A scoped index guarantees
 coverage only for the requested paths.

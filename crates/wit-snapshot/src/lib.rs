@@ -12,6 +12,7 @@
 mod error;
 pub mod memory;
 mod search_path;
+mod symlink;
 mod types;
 
 #[cfg(target_arch = "wasm32")]
@@ -29,6 +30,7 @@ pub use memory::{
 #[cfg(feature = "http")]
 pub use memory::{MemoryPin, ReqwestGitHubClient};
 pub use search_path::{DEFAULT_SEARCH_PER_PAGE, form_encode, search_repositories_path};
+pub use symlink::{MAX_LINK_BYTES, SymlinkPath};
 pub use types::{DirEntry, EntryKind, FileContent, SnapshotProvenance, TreeEntry, TreeView};
 
 /// Open a repository into an immutable snapshot, then list/tree/read against it.

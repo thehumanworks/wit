@@ -4,6 +4,7 @@ pub mod codemode_policy;
 pub mod coverage;
 pub mod dependency;
 pub mod evidence;
+mod excerpt;
 pub mod gitops;
 pub mod go_target;
 pub mod mcp;

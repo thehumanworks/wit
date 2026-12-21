@@ -14,6 +14,7 @@
   "crates/wit/src/snapshot/",
   "crates/wit-snapshot/src/memory.rs",
   "crates/wit-snapshot/src/memory/",
+  "crates/wit-snapshot/src/symlink.rs",
   "crates/wit-contracts/src/cache.rs",
   "crates/wit-contracts/src/refs.rs"
 ]

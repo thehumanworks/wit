@@ -515,3 +515,28 @@ fn contradictory_navigation_options_fail_before_opening_a_repo() -> anyhow::Resu
     }
     Ok(())
 }
+
+#[test]
+fn long_line_excerpts_keep_disk_rg_evidence_and_explicit_full_lines() -> anyhow::Result<()> {
+    let pad = "λ".repeat(58_000);
+    let line = format!("return '{pad}minimumResultsForSearch:17;{pad}'");
+    let source = format!("function demo() {{\n{line}\n}}\n");
+    let fixture = seed_with(&[("bundle.js", &source)])?;
+    let run = |options: &[&str]| -> anyhow::Result<String> {
+        let mut args = vec!["rg", "minimumResultsForSearch", "owner/repo", "bundle.js"];
+        args.extend_from_slice(options);
+        Ok(stdout(&wit(&fixture, &args)?))
+    };
+    let hit = run(&[])?;
+    assert!(hit.starts_with("bundle.js:2:[…]"));
+    assert!(hit.contains("minimumResultsForSearch:17;"));
+    assert!(hit.ends_with("[…]\n") && hit.len() < 300);
+    assert_eq!(run(&["--full-lines"])?, format!("bundle.js:2:{line}\n"));
+    assert_eq!(run(&["-c"])?, "bundle.js:1\n");
+    assert_eq!(run(&["-l"])?, "bundle.js\n");
+    let function = run(&["-W"])?;
+    assert!(function.contains("bundle.js:1-3 demo"));
+    assert!(function.contains(&hit));
+    assert!(function.contains("bundle.js-3- }"));
+    Ok(())
+}

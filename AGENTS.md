@@ -22,6 +22,7 @@ This is a Cargo workspace with several crates:
 - `src/lib.rs`: `SnapshotBackend` / `RepoSnapshot` traits and shared provenance types.
 - `src/memory.rs`: `MemoryBackend<C: GitHubHttpClient>` — sole no-FS snapshot impl (`open` / `list` / `tree` / `read`).
 - `src/memory/browse.rs` (native HTTP) pins a commit and caches bounded shallow directories for the CLI and MCP. Never publish a listing as a complete scan index.
+- `src/memory/browse/locate.rs` takes only path hints from GitHub code search. Check the committed file and keep candidate coverage incomplete. `src/memory/links.rs` and the disk backend use `src/symlink.rs` to follow explicit paths inside the pinned tree.
 - `src/memory/files.rs` (native HTTP) batches explicit CLI reads and filtered scans through GitHub.com GraphQL when authenticated. Use `open_index` for metadata-only reads. A scoped snapshot covers only the requested paths and descendants.
 - `src/fetch.rs` + `src/wasm_abi.rs` (wasm32 only): `FetchGitHubClient` via host `http_get`; exports `open` / `list` / `read` + typed errors.
 - Native `ReqwestGitHubClient` stays behind the `http` feature; wasm32 builds use `--no-default-features` (no reqwest).
@@ -90,7 +91,7 @@ This is a Cargo workspace with several crates:
 | `tree`     | `t`   | Show file tree of a repo (or subtree) | `-r` / `--repo`, `-l` (line counts + token estimates) |
 | `ls`       |       | List directory contents (non-recursive, one level) | `-r` / `--repo`, `-l` (line counts + token estimates) |
 | `cat`      |       | Print a file or an ordered batch of one-based line ranges at one commit. `WIT_CAT_MAX_LINES` defaults to 500 across the batch. | `-r`, `--ranges`, `--traceback`, `--lines`, `--full`, `-n`, `-b`, `-s`, `-E`, `-T`, `-A` |
-| `rg`       | `grep` | Ripgrep-style search within a cached repo | `-r` / `--repo`, `-l`, `-g`, `-C`, `-W`, `--pair-tests`, `--go-target`, `--show-skipped`, `--files`, `--heading`, `--long` (sizes with `-l`) |
+| `rg`       | `grep` | Ripgrep-style search within a cached repo | `-r` / `--repo`, `-l`, `-g`, `-C`, `-W`, `--full-lines`, `--pair-tests`, `--go-target`, `--show-skipped`, `--files`, `--heading`, `--long` (sizes with `-l`) |
 | `sed`      |       | POSIX-style sed on a file from a cached repo | `-r` / `--repo`, `-n`, `-e`, `-f` |
 | `head`     |       | First N lines of a file (default: 10) | `-r` / `--repo`, `-n`, `-N` |
 | `tail`     |       | Last N lines / from line N onward | `-r` / `--repo`, `-n`, `-p`, `-N` |

@@ -1,6 +1,9 @@
 //! `--ref` on CLI repo reads: branches, lightweight and annotated tags, full commit SHAs, and the
 //! commit provenance line every disk read prints on stderr.
 
+#[path = "fixtures/symlinks.rs"]
+mod symlinks;
+
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -360,6 +363,14 @@ fn fixture_with_text(text: &str) -> anyhow::Result<Fixture> {
 }
 
 fn fixture_with_files(text: &str, files: &[(&str, &str)]) -> anyhow::Result<Fixture> {
+    fixture_with_links(text, files, &[])
+}
+
+fn fixture_with_links(
+    text: &str,
+    files: &[(&str, &str)],
+    links: &[(&str, &str)],
+) -> anyhow::Result<Fixture> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let worktree = root.join("worktree");
@@ -393,7 +404,9 @@ fn fixture_with_files(text: &str, files: &[(&str, &str)]) -> anyhow::Result<Fixt
     for (path, body) in files {
         std::fs::write(worktree.join(path), body)?;
     }
-    commit_all(&worktree, "v2")?;
+    run_git(&["add", "."], Some(&worktree))?;
+    symlinks::stage(&worktree, links)?;
+    commit(&worktree, "v2")?;
     let main_sha = git_stdout(&["rev-parse", "HEAD"], &worktree)?;
 
     run_git(&["checkout", "-b", "feature/x"], Some(&worktree))?;
@@ -433,6 +446,10 @@ fn fixture_with_files(text: &str, files: &[(&str, &str)]) -> anyhow::Result<Fixt
 
 fn commit_all(worktree: &Path, message: &str) -> anyhow::Result<()> {
     run_git(&["add", "."], Some(worktree))?;
+    commit(worktree, message)
+}
+
+fn commit(worktree: &Path, message: &str) -> anyhow::Result<()> {
     run_git(
         &[
             "-c",
@@ -752,5 +769,117 @@ fn search_evidence_and_coverage_are_separate_from_match_output() -> anyhow::Resu
     assert_eq!(sites[1]["path"], "src/helpers.py");
     assert_eq!(sites[1]["start_line"], 4);
     assert_provenance(&export, "refs/heads/main", &fx.main_sha, "branch");
+    Ok(())
+}
+
+#[test]
+fn git_links_select_and_cite_destination_without_following_unrequested_aliases()
+-> anyhow::Result<()> {
+    let fx = fixture_with_links(
+        "start\nFOUND\n",
+        &[("src/lib.rs", "pub fn target() {}\n")],
+        &[
+            ("alias", "./src"),
+            ("entry", "alias/lib.rs"),
+            ("pointer", "alias/lines.txt"),
+            ("src/read", "../pointer"),
+            ("broken", "src/missing"),
+            ("outside", "../sibling"),
+            ("loop", "loop"),
+        ],
+    )?;
+    let output = run_wit(
+        &fx,
+        &["cat", "--ref", &fx.main_sha, "owner/repo", "src/read"],
+    )?;
+    assert_eq!(stdout(&output), "start\nFOUND\n");
+    assert_provenance(&output, &fx.main_sha, &fx.main_sha, "pinned");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("src/read -> src/lines.txt"));
+    let ranged = run_wit(
+        &fx,
+        &[
+            "cat",
+            "--ranges",
+            "owner/repo",
+            "pointer:2-2",
+            "alias/lib.rs:1",
+        ],
+    )?;
+    assert!(
+        stdout(&ranged).contains("src/lines.txt:2") && stdout(&ranged).contains("src/lib.rs:1"),
+        "{}",
+        stdout(&ranged)
+    );
+    assert_eq!(
+        stdout(&run_wit(
+            &fx,
+            &["head", "-n", "1", "owner/repo", "pointer"]
+        )?),
+        "start\n"
+    );
+    assert_eq!(
+        stdout(&run_wit(
+            &fx,
+            &["tail", "-n", "1", "owner/repo", "pointer"]
+        )?),
+        "FOUND\n"
+    );
+    for paths in [
+        &[][..],
+        &["pointer"],
+        &["alias"],
+        &["pointer", "src/lines.txt"],
+    ] {
+        let mut args = vec!["rg", "FOUND", "owner/repo"];
+        args.extend_from_slice(paths);
+        assert_eq!(stdout(&run_wit(&fx, &args)?), "src/lines.txt:2:FOUND\n");
+    }
+    let symbols = run_wit(&fx, &["ast", "symbols", "owner/repo", "alias/lib.rs"])?;
+    assert!(stdout(&symbols).contains("src/lib.rs"));
+    let query = run_wit(
+        &fx,
+        &[
+            "ast",
+            "query",
+            "(function_item name: (identifier) @fn)",
+            "owner/repo",
+            "entry",
+        ],
+    )?;
+    assert!(
+        stdout(&query).contains("src/lib.rs") && stdout(&query).contains("target"),
+        "{}",
+        stdout(&query)
+    );
+    let listed = run_wit(&fx, &["ls", "owner/repo", "alias"])?;
+    assert!(stdout(&listed).contains("lines.txt"));
+    assert!(stdout(&listed).contains("[symlink]"), "{}", stdout(&listed));
+    assert_eq!(
+        stdout(&run_wit(&fx, &["rg", "alias/lines", "owner/repo"])?),
+        ""
+    );
+    for path in ["broken", "outside", "loop"] {
+        let output = wit_command(&fx, &["rg", "FOUND", "owner/repo", path]).output()?;
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{path}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("symlink"),
+            "{:?}",
+            output.stderr
+        );
+    }
+    for ignored in ["pointer", "alias", "src/lines.txt"] {
+        let output = wit_command(
+            &fx,
+            &["rg", "--ignore", ignored, "FOUND", "owner/repo", "pointer"],
+        )
+        .output()?;
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{ignored}"
+        );
+    }
     Ok(())
 }

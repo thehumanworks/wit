@@ -25,7 +25,11 @@ For an external import, try `wit dep crossterm openai/codex --from codex-rs/Carg
 
 For an error string, use `wit rg -W 'message' owner/repo src` to include the enclosing function. Check for cuts and read missing lines with `wit cat --lines`. For a Python public name, use `wit ast symbols --export redirect pallets/flask src/flask/__init__.py`. Cite the binding and definition together. If Wit says unresolved, avoid guessing from same-name methods. Check stderr before reporting no matches. Use `--show-skipped` on `rg` or `ast` to see skipped paths.
 
-For named definitions, start with `wit ast symbols --source --name '^(foo|bar)$' owner/repo src/a.py src/b.py`. A directory also works. Cite the `path:start-end` headers. If the 64 KiB limit is reached, narrow the filter or use `cat --lines`. For references, use `wit rg --heading -C 2 PATTERN owner/repo src` to avoid repeating the path on each line.
+If you only know the name, try `wit ast symbols --backend memory --name '^tcp_sendmsg_locked$' torvalds/linux`. On large repos an authenticated lookup may check only GitHub candidates. Matches come from the pinned commit. A miss is inconclusive. Narrow by path when you need exhaustive coverage.
+
+When you know the files, start with `wit ast symbols --source --name '^(foo|bar)$' owner/repo src/a.py src/b.py`. A directory also works. Cite the `path:start-end` headers. If the 64 KiB limit is reached, narrow the filter or use `cat --lines`. For references, use `wit rg --heading -C 2 PATTERN owner/repo src` to avoid repeating the path on each line.
+
+A search line containing `[…]` is an excerpt. For exact text use `wit rg --full-lines` or `wit cat --lines`. When a path follows a Git link, cite the destination path and line.
 
 ## Typical Workflow
 
@@ -65,7 +69,7 @@ Use the snapshot-first workflow:
 3. Call `wit_open` (optionally with `dependency` and `from` for a Cargo or npm import), then reuse its immutable `snapshot_id` for every read in the task. Use `freshness: "require_fresh"` only when a branch must be refreshed before pinning.
 4. Call `wit_list` for bounded structural orientation, `wit_search_code` for one or more known regex queries, and `wit_read` for explicit one-based inclusive line ranges. Send separate expressions for each part of a question. First hits precede repeats. Check `coverage.query_status` in input order and `coverage.complete` before concluding absence. Pass `show_skipped: true` for missing paths or `function_context: true` for an enclosing method.
 5. Call `wit_context` when one deterministic operation should rank and merge bounded evidence across files. Use `pair_tests: true` with one identifier or send a Python `traceback` without queries. Check `ranking_reasons`. For Go, pass `go_target: "linux/amd64"` to `wit_search_code` or `wit_ast` and check `coverage.unknown_build`.
-6. For Python exports pass an entry file in `path` and the exact name in `export` to `wit_ast`. Check `unresolved` on the last item. Call `wit_ast` when structure matters: `mode: "symbols"` (default) returns every definition under `path` with exact line ranges, nesting, and signatures (then `wit_read` exactly that range); `mode: "query"` with `language` runs a raw tree-sitter query. Languages: rust, python, javascript, typescript, tsx, go, java, c.
+6. Try `wit_ast` with `name: "^identifier$"` without a path to locate a definition. Check `coverage.candidates_only` and `coverage.complete` before concluding absence. For Python exports pass an entry file in `path` and the exact name in `export` to `wit_ast`. Check `unresolved` on the last item. Call `wit_ast` when structure matters: `mode: "symbols"` (default) returns every definition under `path` with exact line ranges, nesting, and signatures (then `wit_read` exactly that range); `mode: "query"` with `language` runs a raw tree-sitter query. Languages: rust, python, javascript, typescript, tsx, go, java, c.
 7. When `has_more` is true, pass `next_cursor` back with otherwise unchanged arguments. Cursors are bound to the tool, snapshot, and normalized query.
 
 Evidence items carry repository, commit SHA, path, blob identity, and line provenance. Collection responses are structured and use a 64 KiB whole-response budget. Fetch `wit://skill/SKILL.md`, `wit://guide/workflow`, or `wit://guide/tools` for reusable guidance.

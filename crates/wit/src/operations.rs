@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod locate;
 mod scan;
 use crate::ast::{self, AstCapture, AstLanguage, AstSymbol, SymbolFilter};
 use crate::coverage::{Coverage, ScanReport, SkipReason};
@@ -662,6 +664,7 @@ fn walk_tree(
             context.check()?;
             let kind = match entry.kind {
                 wit_snapshot::EntryKind::File => "blob",
+                wit_snapshot::EntryKind::Symlink => "symlink",
                 wit_snapshot::EntryKind::Dir => "tree",
                 wit_snapshot::EntryKind::Submodule => "commit",
             };
@@ -709,7 +712,12 @@ fn walk_tree(
             return Err(format!("unexpected git ls-tree metadata: {metadata}"));
         }
         let entry = TreeEntry {
-            kind: fields[1].to_string(),
+            kind: if fields[0] == "120000" {
+                "symlink"
+            } else {
+                fields[1]
+            }
+            .to_string(),
             oid: fields[2].to_string(),
             size: fields[3].parse().ok(),
             path: path.to_string(),
@@ -792,6 +800,7 @@ async fn list_memory_snapshot_window(
         let kind = match entry.kind {
             EntryKind::Dir => "directory",
             EntryKind::Submodule => "submodule",
+            EntryKind::Symlink => "symlink",
             EntryKind::File => "file",
         };
         let lines = if include_metadata && entry.kind == EntryKind::File && !entry.sha.is_empty() {
@@ -920,11 +929,13 @@ fn list_snapshot_window(
             repo: snapshot.repo().to_string(),
             commit_sha: snapshot.commit_sha().to_string(),
             path: entry.path.clone(),
-            kind: if entry.kind == "tree" {
-                "directory".to_string()
-            } else {
-                "file".to_string()
-            },
+            kind: match entry.kind.as_str() {
+                "tree" => "directory",
+                "symlink" => "symlink",
+                "commit" => "submodule",
+                _ => "file",
+            }
+            .to_string(),
             blob_sha: (entry.kind == "blob").then(|| entry.oid.clone()),
             size_bytes: include_metadata.then_some(entry.size).flatten(),
             lines,
@@ -1182,20 +1193,24 @@ fn source_evidence(
             commit_sha: snapshot.commit_sha().to_owned(),
             start_line: snippet.start,
             end_line: snippet.end(),
+            lines: snippet
+                .lines
+                .iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    SourceLine::with_matches(
+                        snippet.start + i,
+                        text,
+                        snippet.anchor(i).as_slice(),
+                        Vec::new(),
+                    )
+                })
+                .collect(),
             path: snippet.path,
             blob_sha: snippet.blob_sha,
             score: (count - i) as i64,
             ranking_reasons: vec![snippet.label],
             queries: queries.to_vec(),
-            lines: snippet
-                .lines
-                .into_iter()
-                .enumerate()
-                .map(|(i, text)| SourceLine {
-                    line_number: snippet.start + i,
-                    text,
-                })
-                .collect(),
         })
         .collect()
 }
@@ -1268,11 +1283,8 @@ fn rank_context(mut matches: Vec<SearchItem>, queries: &[String]) -> Vec<Context
         let hit_count = item.score;
         let exact_hits = queries
             .iter()
-            .filter(|query| {
-                item.lines
-                    .iter()
-                    .any(|line| line.text.contains(query.as_str()))
-            })
+            .enumerate()
+            .filter(|(i, query)| item.lines.iter().any(|line| line.exact(*i, query)))
             .count() as u32;
         let path_hits = queries
             .iter()
@@ -1844,10 +1856,7 @@ fn compact_read_lines_page(
         lines: page
             .items
             .into_iter()
-            .map(|item| SourceLine {
-                line_number: item.start_line,
-                text: item.text,
-            })
+            .map(|item| SourceLine::new(item.start_line, item.text))
             .collect(),
         returned_lines: page.returned_items,
         has_more: page.has_more,
@@ -2801,14 +2810,8 @@ mod tests {
             start_line: 1,
             end_line: 3,
             lines: vec![
-                SourceLine {
-                    line_number: 1,
-                    text: "struct Cache".to_string(),
-                },
-                SourceLine {
-                    line_number: 2,
-                    text: "impl Cache".to_string(),
-                },
+                SourceLine::new(1, "struct Cache".to_string()),
+                SourceLine::new(2, "impl Cache".to_string()),
             ],
         };
         let mut second = base.clone();
@@ -2816,10 +2819,7 @@ mod tests {
         second.match_line = 3;
         second.start_line = 2;
         second.end_line = 4;
-        second.lines.push(SourceLine {
-            line_number: 4,
-            text: "}".to_string(),
-        });
+        second.lines.push(SourceLine::new(4, "}".to_string()));
         let ranked = rank_context(
             vec![second, base],
             &["Cache".to_string(), "impl".to_string()],
@@ -2983,6 +2983,38 @@ impl SnapshotHandle<Pin> {
 }
 
 impl SnapshotHandle {
+    /// Bind the public cursor to the caller's request. Select and cite
+    /// evidence at the destination inside that same immutable snapshot.
+    async fn resolved_path(
+        &self,
+        context: &OperationContext,
+        path: &str,
+        excludes: Option<&GlobSet>,
+    ) -> Result<String, String> {
+        context.check()?;
+        if path.is_empty() {
+            return Ok(String::new());
+        }
+        let allowed = |candidate: &str| excludes.is_none_or(|set| !set.is_match(candidate));
+        let resolved = match self {
+            Self::Memory { snapshot, .. } => context
+                .wait(snapshot.resolve_path_filtered(path, allowed))
+                .await?
+                .map_err(snapshot_error)?,
+            Self::Disk {
+                repo_path,
+                commit_sha,
+                ..
+            } => {
+                let repo = gix::open(repo_path).map_err(|_| "cannot read pinned Git repository")?;
+                crate::gitops::links::pinned_path(&repo, commit_sha, path, allowed)
+                    .map_err(|err| err.to_string())?
+            }
+        };
+        context.check()?;
+        Ok(resolved)
+    }
+
     fn repo(&self) -> &str {
         match self {
             Self::Disk { repo, .. } => repo,
@@ -3234,7 +3266,7 @@ pub struct AstArgs {
     pub kinds: Vec<String>,
     /// Trace one exact Python export from a .py path to its definition (up to 12 files).
     pub export: Option<String>,
-    /// symbols mode: keep only names matching this regex.
+    /// Name regex for symbols. Try ^name$ without path for a pinned lookup. Check coverage.candidates_only.
     pub name: Option<String>,
     /// Maximum files parsed (default 200, max 1000).
     pub max_files: Option<usize>,
@@ -3393,7 +3425,10 @@ pub enum ListResponse {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SourceLine {
     pub line_number: usize,
+    /// Search excerpts mark omitted text with […]. Use read for the original line.
     pub text: String,
+    #[serde(skip)]
+    excerpt: Option<Arc<scan::Excerpt>>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -3880,6 +3915,7 @@ impl WitOperations {
                 },
             )
             .await?;
+        let base_path = snapshot.resolved_path(context, &base_path, None).await?;
         let items = if snapshot.memory().is_some() {
             list_memory_snapshot_window(
                 context,
@@ -3975,6 +4011,9 @@ impl WitOperations {
             args.cursor.as_deref(),
         )?;
         let snapshot = snapshot.load(context, View::Index(&path_prefix)).await?;
+        let path_prefix = snapshot
+            .resolved_path(context, &path_prefix, excludes.as_ref())
+            .await?;
         let filters = SearchPathFilters {
             go_target,
             includes: globs,
@@ -4047,38 +4086,25 @@ impl WitOperations {
         } else {
             language
         };
-        let single_file_language = if language.is_none() && !path_prefix.is_empty() {
-            AstLanguage::from_path(&path_prefix)
-        } else {
-            None
-        };
-        let query = match args.mode {
-            AstMode::Query => {
-                let query = args
-                    .query
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|query| !query.is_empty())
-                    .ok_or_else(|| {
-                        "query mode requires a non-empty tree-sitter query".to_string()
-                    })?;
-                let target = language.or(single_file_language).ok_or_else(|| {
-                    "query mode needs language (rust, python, javascript, typescript, tsx, go, java, c) unless path names a single source file".to_string()
-                })?;
-                ast::validate_query(target, query).map_err(|err| err.to_string())?;
-                Some((target, query.to_string()))
+        let query = args
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|query| !query.is_empty());
+        match args.mode {
+            AstMode::Symbols if query.is_some() => {
+                return Err("query is only accepted with mode: 'query'".into());
             }
-            AstMode::Symbols => {
-                if args
-                    .query
-                    .as_deref()
-                    .is_some_and(|query| !query.trim().is_empty())
-                {
-                    return Err("query is only accepted with mode: 'query'".to_string());
-                }
-                None
+            AstMode::Query if query.is_none() => {
+                return Err("query mode requires a non-empty tree-sitter query".into());
             }
-        };
+            AstMode::Query if language.is_none() && path_prefix.is_empty() => {
+                return Err(
+                    "query mode needs language unless path names a single source file".into(),
+                );
+            }
+            _ => {}
+        }
         let filter = SymbolFilter {
             kinds: args
                 .kinds
@@ -4111,7 +4137,61 @@ impl WitOperations {
             "max_items",
         )?;
         let max_bytes = validate_budget(args.max_bytes)?;
-        let fingerprint = fingerprint(&json!({
+        let filters = SearchPathFilters {
+            go_target,
+            includes,
+            prefix: path_prefix.clone(),
+            excludes,
+        };
+        let accepts = |path: &str| {
+            AstLanguage::from_path(path)
+                .is_some_and(|lang| language.is_none_or(|target| lang == target))
+        };
+        let mut report = ScanReport::for_page(args.show_skipped);
+        let snapshot = if path_prefix.is_empty()
+            && query.is_none()
+            && args.export.is_none()
+            && let Some(name) = filter.hint_name()
+            && let SnapshotHandle::Memory {
+                snapshot: pin,
+                snapshot_id,
+            } = &snapshot
+        {
+            let index = context
+                .wait(pin.symbol_index(name, max_files, |p| accepts(p) && filters.accepts(p)))
+                .await?
+                .map_err(snapshot_error)?;
+            report.candidates_only = index.candidates_only;
+            SnapshotHandle::Memory {
+                snapshot: index.snapshot,
+                snapshot_id: snapshot_id.clone(),
+            }
+        } else {
+            snapshot
+                .load(
+                    context,
+                    View::Index(if args.export.is_some() {
+                        ""
+                    } else {
+                        &path_prefix
+                    }),
+                )
+                .await?
+        };
+        let resolved = snapshot
+            .resolved_path(context, &path_prefix, filters.excludes.as_ref())
+            .await?;
+        let query = if let Some(query) = query {
+            // Infer from the destination, even for extensionless aliases.
+            let target = language.or_else(||AstLanguage::from_path(&resolved)).ok_or_else(|| {
+                "query mode needs language (rust, python, javascript, typescript, tsx, go, java, c) unless path names a single source file".to_string()
+            })?;
+            ast::validate_query(target, query).map_err(|err| err.to_string())?;
+            Some((target, query.to_string()))
+        } else {
+            None
+        };
+        let mut key = json!({
             "snapshot_id": args.snapshot_id,
             "go_target": args.go_target,
             "mode": args.mode,
@@ -4127,30 +4207,36 @@ impl WitOperations {
             "max_items": max_items,
             "include_rendered_text": args.include_rendered_text,
             "show_skipped": args.show_skipped,
-        }))?;
+        });
+        if report.candidates_only
+            && let Some(view) = snapshot.memory()
+        {
+            // The default branch can move between pages. A different candidate
+            // set must invalidate a cursor even when the pin remains unchanged.
+            key["candidates"] = json!(
+                view.walk_entries()
+                    .into_iter()
+                    .map(|entry| (entry.path, entry.sha))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let fingerprint = fingerprint(&key)?;
         let offset = cursor_offset(
             "wit_ast",
             Some(snapshot.snapshot_id()),
             &fingerprint,
             args.cursor.as_deref(),
         )?;
-        let snapshot = snapshot
-            .load(
-                context,
-                View::Index(if args.export.is_some() {
-                    ""
-                } else {
-                    &path_prefix
-                }),
-            )
-            .await?;
-
-        let mut report = ScanReport::for_page(args.show_skipped);
+        let path_prefix = resolved;
+        let filters = SearchPathFilters {
+            prefix: path_prefix.clone(),
+            ..filters
+        };
         if let Some(public) = args.export.as_deref() {
             if args.mode != AstMode::Symbols
                 || args.name.is_some()
                 || !args.kinds.is_empty()
-                || includes.is_some()
+                || filters.includes.is_some()
                 || language.is_some_and(|lang| lang != AstLanguage::Python)
             {
                 return Err(
@@ -4163,7 +4249,7 @@ impl WitOperations {
                 &path_prefix,
                 public,
                 max_files,
-                excludes.as_ref(),
+                filters.excludes.as_ref(),
             )
             .await?;
             context.check()?;
@@ -4179,20 +4265,18 @@ impl WitOperations {
                 render_ast_items,
             );
         }
-        let filters = SearchPathFilters {
-            go_target,
-            includes,
-            prefix: path_prefix,
-            excludes,
-        };
-        let wanted = query.as_ref().map(|(lang, _)| *lang).or(language);
-        let accepts = |path: &str| {
-            AstLanguage::from_path(path)
-                .is_some_and(|lang| wanted.is_none_or(|target| lang == target))
-        };
         let limit = max_items + 1;
         let mut seen = 0usize;
         let mut items = Vec::new();
+        let accepts = |path: &str| {
+            accepts(path)
+                && query
+                    .as_ref()
+                    .is_none_or(|(wanted, _)| AstLanguage::from_path(path) == Some(*wanted))
+        };
+        // Preserve bare regex substring matches behind exact definitions.
+        let preferred = filter.hint_name().filter(|_| report.candidates_only);
+        let mut other = Vec::new();
         filters
             .scan(
                 context,
@@ -4240,6 +4324,12 @@ impl WitOperations {
                         },
                     };
                     for item in file_items {
+                        if preferred.is_some_and(|name| name != item.name) {
+                            if other.len() < offset.saturating_add(limit) {
+                                other.push(item);
+                            }
+                            continue;
+                        }
                         if seen < offset {
                             seen += 1;
                             continue;
@@ -4254,6 +4344,12 @@ impl WitOperations {
                 },
             )
             .await?;
+        items.extend(
+            other
+                .into_iter()
+                .skip(offset.saturating_sub(seen))
+                .take(limit - items.len()),
+        );
         let page = paginate_scan(
             "wit_ast",
             Some(snapshot.snapshot_id()),
@@ -4313,6 +4409,7 @@ impl WitOperations {
             args.cursor.as_deref(),
         )?;
         let snapshot = snapshot.load(context, View::Index(&path)).await?;
+        let path = snapshot.resolved_path(context, &path, None).await?;
         let items = if snapshot.memory().is_some() {
             read_memory_snapshot_window(
                 context,
@@ -4506,7 +4603,7 @@ impl WitOperations {
             max_bytes,
             args.include_rendered_text,
             Some(&report),
-            |_| false,
+            |item| SourceLine::narrow(&mut item.lines),
             render_context_items,
         )?;
         context.check()?;

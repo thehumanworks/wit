@@ -2,6 +2,7 @@ use super::cloud;
 use crate::{
     ast::Functions,
     coverage::{ScanReport, SkipReason},
+    excerpt,
     go_target::GoTarget,
     operation_context::{OperationContext, command_output},
 };
@@ -1344,6 +1345,8 @@ pub struct GrepOptions {
     pub max_count: Option<usize>,
     /// Expand hits to enclosing functions (-W)
     pub function_context: bool,
+    /// Disable marked excerpts on long source lines.
+    pub full_lines: bool,
     /// Lines of context before match (-B)
     pub before_context: usize,
     /// Lines of context after match (-A)
@@ -1599,11 +1602,27 @@ pub(crate) fn search_with_matcher(
                 .strip_suffix(b"\r\n")
                 .or_else(|| bytes.strip_suffix(b"\n"))
                 .unwrap_or(bytes);
+            let is_context = hits.next_if_eq(&i).is_none();
+            let content = if opts.full_lines || content.len() <= excerpt::WIDTH {
+                String::from_utf8_lossy(content).into_owned()
+            } else {
+                // Match against the same LF-stripped bytes as grep-searcher.
+                // A CR just before LF is not part of the displayed content.
+                let anchor =
+                    if is_context || opts.invert_match || opts.count || opts.files_with_matches {
+                        None
+                    } else {
+                        matcher
+                            .find(bytes.strip_suffix(b"\n").unwrap_or(bytes))?
+                            .map(|m| (m.start().min(content.len()), m.end().min(content.len())))
+                    };
+                excerpt::render(content, anchor.as_slice(), excerpt::WIDTH)
+            };
             results.push(GrepMatch {
                 path: path.to_owned(),
                 line_number: i as u64 + 1,
-                content: String::from_utf8_lossy(content).into_owned(),
-                is_context: hits.next_if_eq(&i).is_none(),
+                content,
+                is_context,
             });
         }
     }
@@ -2829,9 +2848,13 @@ pub fn grep_repo_with_report(
     report: &mut ScanReport,
 ) -> anyhow::Result<GrepResult> {
     let matcher = opts.matcher(pattern)?;
-    let selects = opts.selector()?;
-    let tree = repo.head_commit()?.tree()?;
     let ignore_matcher = IgnoreMatcher::new(&opts.ignore)?;
+    let mut scoped = opts.clone();
+    for path in &mut scoped.paths {
+        *path = super::links::resolve_path(repo, path, &ignore_matcher, false)?;
+    }
+    let selects = scoped.selector()?;
+    let tree = repo.head_commit()?.tree()?;
 
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut recorder)?;
@@ -2982,13 +3005,19 @@ pub fn walk_text_blobs_with_report(
 ) -> anyhow::Result<()> {
     let ignore_matcher = IgnoreMatcher::new(&opts.ignore)?;
     let matches = path_glob(opts.glob.as_deref())?;
+    let prefix = opts
+        .path_prefix
+        .as_deref()
+        .map(|path| super::links::resolve_path(repo, path, &ignore_matcher, false))
+        .transpose()?
+        .unwrap_or_default();
     let entries = sorted_blob_paths(repo)?;
     for (path, oid) in entries {
         if !accepts(&path)
             || opts
                 .go_target
                 .is_some_and(|target| !target.candidate(&path))
-            || !path_under_prefix(&path, opts.path_prefix.as_deref().unwrap_or(""))
+            || !path_under_prefix(&path, &prefix)
             || ignore_matcher.is_ignored(&path)
             || !matches(&path)
         {
@@ -3030,26 +3059,8 @@ pub fn read_file_with_ignore(
     path: &str,
     ignore_patterns: &[String],
 ) -> anyhow::Result<String> {
-    let ignore_matcher = IgnoreMatcher::new(ignore_patterns)?;
-    let normalized_path = normalize_repo_path(path);
-    if ignore_matcher.is_ignored(&normalized_path) {
-        anyhow::bail!("File '{}' is excluded by --ignore", path);
-    }
-
-    let tree = repo.head_commit()?.tree()?;
-
-    let entry = match tree.lookup_entry_by_path(path)? {
-        Some(entry) => entry,
-        None => anyhow::bail!("{}", not_found_message(repo, path, false)),
-    };
-
-    let object = entry.object()?;
-    let blob = object
-        .try_into_blob()
-        .with_context(|| format!("Not a file: {path}"))?;
-    let content = blob.data.to_str()?;
-
-    Ok(content.to_string())
+    let ignore = IgnoreMatcher::new(ignore_patterns)?;
+    Ok(super::links::read_file_at(repo, path, &ignore)?.text)
 }
 
 /// Up to five repository paths an agent probably meant when `requested` does not exist.
@@ -3131,15 +3142,8 @@ pub fn suggest_repo_paths(repo: &gix::Repository, requested: &str, dirs: bool) -
 
 /// Fail with suggestions when a tree/ls path does not exist, instead of printing an empty listing.
 pub fn ensure_repo_path_exists(repo: &gix::Repository, path: Option<&str>) -> anyhow::Result<()> {
-    let Some(path) = path.map(normalize_repo_path).filter(|p| !p.is_empty()) else {
-        return Ok(());
-    };
-    let tree = repo.head_commit()?.tree()?;
-    let Some(entry) = tree.lookup_entry_by_path(&path)? else {
-        anyhow::bail!("{}", not_found_message(repo, &path, true));
-    };
-    if !entry.mode().is_tree() {
-        anyhow::bail!("{path} is not a directory");
+    if let Some(path) = path {
+        super::links::resolve_path(repo, path, &IgnoreMatcher::new(&[])?, true)?;
     }
     Ok(())
 }
@@ -3147,19 +3151,9 @@ pub fn ensure_repo_path_exists(repo: &gix::Repository, path: Option<&str>) -> an
 /// Fail with suggestions when any `wit rg` search path is missing, instead of
 /// printing no matches (which reads as "the pattern is not in the repo").
 pub fn ensure_search_paths_exist(repo: &gix::Repository, paths: &[String]) -> anyhow::Result<()> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    let tree = repo.head_commit()?.tree()?;
+    let ignore = IgnoreMatcher::new(&[])?;
     for path in paths {
-        let path = normalize_repo_path(path);
-        if !path.is_empty() && tree.lookup_entry_by_path(&path)?.is_none() {
-            let looks_like_file = path
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| name.contains('.'));
-            anyhow::bail!("{}", not_found_message(repo, &path, !looks_like_file));
-        }
+        super::links::resolve_path(repo, path, &ignore, false)?;
     }
     Ok(())
 }
@@ -3277,6 +3271,7 @@ fn count_lines(data: &[u8]) -> usize {
 pub struct FileMetadata {
     pub name: String,
     pub is_dir: bool,
+    pub is_symlink: bool,
     pub size_bytes: Option<u64>,
     pub lines: Option<usize>,
     pub is_binary: bool,
@@ -3304,15 +3299,18 @@ pub fn list_dir_with_ignore(
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut recorder)?;
 
-    let prefix = normalize_repo_path(path.unwrap_or(""));
+    let prefix = super::links::resolve_path(repo, path.unwrap_or(""), &ignore_matcher, true)?;
 
     // Collect immediate children: deduplicate directory components
     let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    // file_name -> (oid, is first occurrence)
-    let mut files: std::collections::BTreeMap<String, gix::ObjectId> =
+    let mut files: std::collections::BTreeMap<String, (gix::ObjectId, bool)> =
         std::collections::BTreeMap::new();
 
-    for entry in recorder.records.iter().filter(|e| e.mode.is_blob()) {
+    for entry in recorder
+        .records
+        .iter()
+        .filter(|e| e.mode.is_blob() || e.mode.is_link())
+    {
         let full_path = entry.filepath.to_str()?.to_string();
         if ignore_matcher.is_ignored(&full_path) {
             continue;
@@ -3326,7 +3324,7 @@ pub fn list_dir_with_ignore(
         if hi < full_path.len() {
             dirs.insert(name);
         } else {
-            files.insert(name, entry.oid);
+            files.insert(name, (entry.oid, entry.mode.is_link()));
         }
     }
 
@@ -3337,6 +3335,7 @@ pub fn list_dir_with_ignore(
         results.push(FileMetadata {
             name: name.clone(),
             is_dir: true,
+            is_symlink: false,
             size_bytes: None,
             lines: None,
             is_binary: false,
@@ -3344,8 +3343,8 @@ pub fn list_dir_with_ignore(
     }
 
     // Files (sorted)
-    for (name, oid) in &files {
-        if long {
+    for (name, (oid, is_symlink)) in &files {
+        if long && !is_symlink {
             let object = repo.find_object(*oid)?;
             let blob = object.into_blob();
             let is_binary = blob.data.find_byte(0).is_some();
@@ -3358,6 +3357,7 @@ pub fn list_dir_with_ignore(
             results.push(FileMetadata {
                 name: name.clone(),
                 is_dir: false,
+                is_symlink: *is_symlink,
                 size_bytes,
                 lines,
                 is_binary,
@@ -3366,6 +3366,7 @@ pub fn list_dir_with_ignore(
             results.push(FileMetadata {
                 name: name.clone(),
                 is_dir: false,
+                is_symlink: *is_symlink,
                 size_bytes: None,
                 lines: None,
                 is_binary: false,
@@ -3403,7 +3404,7 @@ pub fn collect_tree(
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut recorder)?;
 
-    let base = normalize_repo_path(subdir.unwrap_or(""));
+    let base = super::links::resolve_path(repo, subdir.unwrap_or(""), &ignore_matcher, true)?;
     let root_label = if base.is_empty() {
         "."
     } else {
@@ -3416,7 +3417,7 @@ pub fn collect_tree(
     let mut paths: Vec<_> = recorder
         .records
         .iter()
-        .filter(|e| e.mode.is_blob())
+        .filter(|e| e.mode.is_blob() || e.mode.is_link())
         .filter(|e| {
             e.filepath
                 .to_str()
@@ -3457,7 +3458,9 @@ pub fn collect_tree(
 
         // Add the file (last part)
         if let Some(&filename) = parts.last() {
-            if long {
+            if entry.mode.is_link() {
+                builder.add_empty_child(format!("{filename} [symlink]"));
+            } else if long {
                 let object = repo.find_object(entry.oid)?;
                 let blob = object.into_blob();
                 let is_binary = blob.data.find_byte(0).is_some();
@@ -3507,10 +3510,11 @@ pub fn tree_overview(
     let paths = recorder
         .records
         .iter()
-        .filter(|entry| entry.mode.is_blob())
+        .filter(|entry| entry.mode.is_blob() || entry.mode.is_link())
         .filter_map(|entry| entry.filepath.to_str().ok())
         .filter(|path| !ignore_matcher.is_ignored(path));
-    Ok(tree_overview_from_paths(paths, subdir, max_lines))
+    let base = super::links::resolve_path(repo, subdir.unwrap_or(""), &ignore_matcher, true)?;
+    Ok(tree_overview_from_paths(paths, Some(&base), max_lines))
 }
 
 /// Summarize already filtered paths without opening blobs on either backend.
@@ -3648,7 +3652,8 @@ pub fn tree_text_with_ignore(
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut recorder)?;
 
-    let subdir = subdir.map(|s| s.trim_end_matches('/'));
+    let base = super::links::resolve_path(repo, subdir.unwrap_or(""), &ignore_matcher, true)?;
+    let subdir = (!base.is_empty()).then_some(base.as_str());
     let (root_label, prefix_to_strip) = match subdir {
         Some(dir) => (
             dir.split('/').next_back().unwrap_or(dir).to_string(),
@@ -3660,7 +3665,7 @@ pub fn tree_text_with_ignore(
     let mut paths: Vec<_> = recorder
         .records
         .iter()
-        .filter(|entry| entry.mode.is_blob())
+        .filter(|entry| entry.mode.is_blob() || entry.mode.is_link())
         .filter(|entry| {
             entry
                 .filepath
@@ -3704,7 +3709,11 @@ pub fn tree_text_with_ignore(
             .map(ToString::to_string)
             .collect::<Vec<_>>();
 
-        if long && let Some(filename) = parts.last_mut() {
+        if entry.mode.is_link()
+            && let Some(filename) = parts.last_mut()
+        {
+            filename.push_str(" [symlink]");
+        } else if long && let Some(filename) = parts.last_mut() {
             let object = repo.find_object(entry.oid)?;
             let blob = object.into_blob();
             if blob.data.find_byte(0).is_some() {

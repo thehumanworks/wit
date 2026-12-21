@@ -28,21 +28,21 @@
     "signature": "list({ snapshot_id, path?, depth?, format?: 'structured' | 'paths', cursor?, max_items?, max_bytes? })"
   },
   {
-    "description": "Search regexes, first hit per term before repeats. Check coverage before concluding absence. Narrow with path_prefix, glob/globs or exclude.",
+    "description": "Search regexes, first hit per term before repeats. […] marks cuts on long lines. Narrow with path_prefix or globs. Check coverage before concluding absence.",
     "example": "await codemode.wit.searchCode({ snapshot_id, queries: ['pub struct'], path_prefix: 'src', exclude: ['**/tests/**'] })",
     "name": "searchCode",
     "operation": "wit_search_code",
     "signature": "searchCode({ snapshot_id, queries, path_prefix?, glob?, globs?, exclude?, go_target?, context_lines?, function_context?, show_skipped?, cursor?, max_results?, max_bytes? })"
   },
   {
-    "description": "Read a one-based inclusive line range of one file",
+    "description": "Read original lines by one-based inclusive range. In-repo links cite the destination.",
     "example": "await codemode.wit.read({ snapshot_id, path: 'README.md', start_line: 1, end_line: 80 })",
     "name": "read",
     "operation": "wit_read",
     "signature": "read({ snapshot_id, path, start_line?, end_line?, format?: 'text' | 'lines' | 'structured', cursor?, max_lines?, max_bytes? })"
   },
   {
-    "description": "Structural search on a snapshot via tree-sitter: mode 'symbols' (default) returns definitions with exact ranges or traces a Python export. Mode 'query' runs a raw query.",
+    "description": "Find definition ranges by name, trace a Python export or run a tree-sitter query. For ^name$ without path, check coverage.candidates_only before inferring absence.",
     "example": "await codemode.wit.ast({ snapshot_id, path: 'src', kinds: ['fn'], name: '^render$' })",
     "name": "ast",
     "operation": "wit_ast",

@@ -33,6 +33,8 @@ Options:
           Maximum number of matches to show (-m 0 disables searching, like rg)
   -W, --function-context
           Show the enclosing function or method (up to 60 lines), marking cuts
+      --full-lines
+          Show full source lines instead of match excerpts marked with […]
       --pair-tests
           Pair an exact identifier's assignment and use with a test (AST languages)
       --go-target <OS[/ARCH]>

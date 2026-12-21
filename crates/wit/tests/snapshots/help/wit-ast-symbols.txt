@@ -14,7 +14,7 @@ Options:
       --source                 Print matching definition lines with path:start-end headers (64 KiB total)
   -k, --kind <KIND>            Keep only these kind labels (fn, struct, class, method, ...); repeatable
       --export <NAME>          Trace one exact Python export from a module to its definition (up to 12 files)
-      --name <REGEX>           Keep only definitions whose name matches this regex
+      --name <REGEX>           Match definition names by regex. Try ^name$ without PATH for a pinned lookup in large repos (authenticated memory mode, partial coverage)
   -g, --glob <GLOB>            Glob pattern to filter files (e.g., "*.rs", "src/**")
       --lang <LANG>            Restrict to one language (rust, python, javascript, typescript, tsx, go, java, c)
       --go-target <OS[/ARCH]>  Select production Go files for OS[/ARCH], reporting unresolved build conditions

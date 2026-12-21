@@ -904,7 +904,11 @@ fn seed_cached_repo(cache_dir: &Path) -> anyhow::Result<CachedRepoFixture> {
     std::fs::write(worktree.join("src/lib.rs"), "pub fn demo() {}\n")?;
     std::fs::write(
         worktree.join("medium.txt"),
-        format!("{}\n", "x".repeat(1500)),
+        format!(
+            "{}backdrop-zindex:1050;{}\n",
+            "x".repeat(900),
+            "y".repeat(579)
+        ),
     )?;
     run_git(&["add", "."], Some(&worktree))?;
     commit(&worktree, "fixture")?;
@@ -1017,4 +1021,35 @@ fn git_command(args: &[&str], workdir: Option<&Path>) -> Command {
         command.current_dir(workdir);
     }
     command
+}
+
+#[tokio::test]
+async fn long_line_excerpts_reach_both_code_mode_search_methods() -> anyhow::Result<()> {
+    let _serial = lock_stdio_child_tests().await;
+    let temp = tempfile::tempdir()?;
+    let cache = tempfile::tempdir()?;
+    let fixture = seed_cached_repo(cache.path())?;
+    let client = start_code_client(temp.path(), Some((cache.path(), &fixture.git_config))).await?;
+    let result = call_code_success(
+        &client,
+        r#"
+        const { snapshot_id } = await codemode.wit.open({ repo: "owner/repo" });
+        const args = { snapshot_id, queries: ["backdrop-zindex"], max_bytes: 1024 };
+        const search = await codemode.wit.searchCode(args);
+        const context = await codemode.wit.context(args);
+        const read = await codemode.wit.read({snapshot_id, path: search.items[0].path});
+        return [search.items[0].lines[0], context.items[0].lines[0], read.text.length];
+        "#,
+    )
+    .await?;
+    for item in [&result[0], &result[1]] {
+        let text = item["text"].as_str().unwrap();
+        assert_eq!(item["line_number"], 1);
+        assert!(text.starts_with("[…]") && text.ends_with("[…]"));
+        assert!(text.contains("backdrop-zindex:1050;"));
+        assert!(text.len() < 300);
+    }
+    assert_eq!(result[2], 1500);
+    shutdown_client(client).await?;
+    wait_for_empty_directory(temp.path()).await
 }

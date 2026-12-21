@@ -1,5 +1,7 @@
 #[path = "fixtures/investigation.rs"]
 mod investigation;
+#[path = "fixtures/symlinks.rs"]
+mod symlinks;
 
 use rmcp::{
     ServiceExt,
@@ -271,6 +273,9 @@ async fn wit_mcp_v2_snapshot_provenance_pagination_and_replay() -> anyhow::Resul
                 .contains("not_supported")
         );
 
+        mark("symlink provenance and filtering");
+        check_link_paths(&client, &snapshot_id, &original_sha).await?;
+        mark("pagination and search");
         let first_list = call_tool_json(
             &client,
             "wit_list",
@@ -674,6 +679,70 @@ async fn wit_mcp_v2_snapshot_provenance_pagination_and_replay() -> anyhow::Resul
     })?
 }
 
+async fn check_link_paths(client: &McpClient, snapshot_id: &str, sha: &str) -> anyhow::Result<()> {
+    let list = call_tool_json(
+        client,
+        "wit_list",
+        object!({"snapshot_id":snapshot_id,"path":"alias"}),
+    )
+    .await?;
+    let file = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["path"] == "src/lib.rs")
+        .unwrap();
+    let oid = file["blob_sha"].as_str().unwrap();
+    for (name, args) in [
+        (
+            "wit_ast",
+            object!({"snapshot_id":snapshot_id,"path":"entry","mode":"query","query":"(function_item name: (identifier) @fn)"}),
+        ),
+        (
+            "wit_read",
+            object!({"snapshot_id":snapshot_id, "path":"entry"}),
+        ),
+        (
+            "wit_ast",
+            object!({"snapshot_id":snapshot_id,"path":"entry","name":"^demo$"}),
+        ),
+        (
+            "wit_search_code",
+            object!({"snapshot_id":snapshot_id,"path_prefix":"entry","queries":["fn demo"]}),
+        ),
+        (
+            "wit_search_code",
+            object!({"snapshot_id":snapshot_id,"path_prefix":"alias/lib.rs","queries":["fn demo"]}),
+        ),
+    ] {
+        let page = call_tool_json(client, name, args).await?;
+        assert_eq!(page["returned_items"], 1, "{name} {page}");
+        let item = &page["items"][0];
+        assert_eq!(item["path"], "src/lib.rs");
+        assert_eq!(item["commit_sha"], sha);
+        assert_eq!(item["blob_sha"], oid);
+        assert_eq!(item["start_line"], 1);
+    }
+    let all = call_tool_json(
+        client,
+        "wit_search_code",
+        object!({"snapshot_id":snapshot_id,"queries":["fn demo|^alias/lib[.]rs$"]}),
+    )
+    .await?;
+    assert_eq!(all["returned_items"], 1, "{all}");
+    for (alias, exclude) in [("entry", "src/**"), ("entry", "alias"), ("broken", "other")] {
+        let invalid = client.call_tool(CallToolRequestParams::new("wit_search_code").with_arguments(object!({
+            "snapshot_id":snapshot_id,"path_prefix":alias,"queries":["demo"],"exclude":[exclude]
+        }))).await?;
+        assert_eq!(
+            invalid.is_error,
+            Some(true),
+            "{alias} {exclude} {invalid:?}"
+        );
+    }
+    Ok(())
+}
+
 async fn call_tool_json(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
     name: &str,
@@ -724,6 +793,14 @@ fn seed_cached_repo(cache_dir: &Path) -> anyhow::Result<CachedRepoFixture> {
         std::fs::write(path, text)?;
     }
     run_git(&["add", "."], Some(&worktree))?;
+    symlinks::stage(
+        &worktree,
+        &[
+            ("alias", "src"),
+            ("entry", "alias/lib.rs"),
+            ("broken", "missing"),
+        ],
+    )?;
     run_git(
         &[
             "-c",

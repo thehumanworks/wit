@@ -19,7 +19,7 @@ use wit::{
         BlobWalkOptions, BranchMetadata, CacheAcquisitionMode, CacheBranchSelection, CachedRead,
         GrepOptions, GrepResult, IgnoreMatcher, collect_tree, grep_repo_with_report,
         list_dir_with_ignore, list_remote_branches, open_github_ref, read_file,
-        read_file_with_ignore, revalidate_github_repo, walk_text_blobs_with_report,
+        revalidate_github_repo, walk_text_blobs_with_report,
     },
     go_target::GoTarget,
     mcp::McpMode,
@@ -331,6 +331,10 @@ enum Commands {
         #[arg(short = 'W', long, conflicts_with_all = ["files", "count", "files_with_matches", "invert_match"])]
         function_context: bool,
 
+        /// Show full source lines instead of match excerpts marked with […]
+        #[arg(long, conflicts_with_all = ["files", "files_with_matches", "count"])]
+        full_lines: bool,
+
         /// Pair an exact identifier's assignment and use with a test (AST languages)
         #[arg(long, conflicts_with_all = ["files", "files_with_matches", "count", "long_format", "heading", "context", "before_context", "after_context", "invert_match", "smart_case", "ignore_case", "function_context", "max_count"])]
         pair_tests: bool,
@@ -587,7 +591,7 @@ enum AstCommands {
         #[arg(long, value_name = "NAME", conflicts_with_all = ["name", "kind", "source", "glob"])]
         export: Option<String>,
 
-        /// Keep only definitions whose name matches this regex
+        /// Match definition names by regex. Try ^name$ without PATH for a pinned lookup in large repos (authenticated memory mode, partial coverage)
         #[arg(long = "name", value_name = "REGEX")]
         name: Option<String>,
 
@@ -710,6 +714,34 @@ async fn open_disk_repo(
     let (repository, provenance) = open_github_ref(repo, reference, mode).await?;
     eprintln!("{}", provenance.render());
     Ok(repository)
+}
+
+/// Mirror memory-mode citations without mixing a symlink's blob with
+/// the line numbers and text of its destination.
+fn disk_path(
+    repository: &gix::Repository,
+    path: &str,
+    ignore: &IgnoreMatcher,
+    directory: bool,
+) -> anyhow::Result<String> {
+    let resolved = wit::gitops::links::resolve_path(repository, path, ignore, directory)?;
+    if resolved != wit_snapshot::normalize_repo_path(path) {
+        let target = if resolved.is_empty() { "." } else { &resolved };
+        eprintln!("symlink: {path} -> {target}");
+    }
+    Ok(resolved)
+}
+
+fn disk_file(
+    repository: &gix::Repository,
+    path: &str,
+    patterns: &[String],
+) -> anyhow::Result<String> {
+    let file = wit::gitops::links::read_file_at(repository, path, &IgnoreMatcher::new(patterns)?)?;
+    if file.path != wit_snapshot::normalize_repo_path(path) {
+        eprintln!("symlink: {path} -> {}", file.path);
+    }
+    Ok(file.text)
 }
 
 /// Resolve repository from optional `-r/--repo` and optional positional `owner/repo`.
@@ -1150,6 +1182,49 @@ async fn open_memory_snapshot(
     Ok(MemoryBackend::from_env()?.pin(repo, branch).await?)
 }
 
+async fn memory_path(
+    snapshot: &session::Snapshot,
+    path: &str,
+    ignore: &IgnoreMatcher,
+) -> anyhow::Result<String> {
+    let resolved = match snapshot
+        .resolve_path_filtered(path, |p| !ignore.is_ignored(p))
+        .await
+    {
+        Err(wit_snapshot::SnapshotError::MissingPath(_)) => {
+            wit::snapshot::ensure_memory_paths_exist(snapshot, &[path.to_owned()])?;
+            anyhow::bail!("Path not found: {path}")
+        }
+        result => result?,
+    };
+    if resolved != wit_snapshot::normalize_repo_path(path) {
+        let target = if resolved.is_empty() { "." } else { &resolved };
+        eprintln!("symlink: {path} -> {target}");
+    }
+    Ok(resolved)
+}
+
+#[allow(clippy::large_enum_variant)]
+enum ScanSource {
+    Disk(CachedRead),
+    Memory(session::Snapshot),
+}
+
+impl ScanSource {
+    /// Resolve before selecting files or inferring a grammar. An alias may
+    /// have a different extension from the source it names, or none at all.
+    async fn resolve_paths(&self, paths: &mut [String], patterns: &[String]) -> anyhow::Result<()> {
+        let ignore = IgnoreMatcher::new(patterns)?;
+        for path in paths {
+            *path = match self {
+                Self::Disk(repo) => disk_path(repo, path, &ignore, false)?,
+                Self::Memory(snap) => memory_path(snap, path, &ignore).await?,
+            };
+        }
+        Ok(())
+    }
+}
+
 async fn memory_file(
     memory: &Memory,
     repo: &str,
@@ -1157,16 +1232,18 @@ async fn memory_file(
     path: &str,
     ignore: &[String],
 ) -> anyhow::Result<String> {
-    if IgnoreMatcher::new(ignore)?.is_ignored(&wit_snapshot::normalize_repo_path(path)) {
+    let ignore = IgnoreMatcher::new(ignore)?;
+    if ignore.is_ignored(&wit_snapshot::normalize_repo_path(path)) {
         anyhow::bail!("File '{path}' is excluded by --ignore");
     }
     let snap = memory
         .open(repo, reference, &[path.to_owned()], false)
         .await?;
-    read_memory_text(&snap, path, &[]).await
+    let path = memory_path(&snap, path, &ignore).await?;
+    read_memory_text(&snap, &path, &[]).await
 }
 
-fn print_snippets(items: Vec<Snippet>) {
+fn print_snippets(items: Vec<Snippet>, full_lines: bool) {
     for item in items {
         println!(
             "{}:{}-{}  [{}]",
@@ -1175,15 +1252,8 @@ fn print_snippets(items: Vec<Snippet>) {
             item.end(),
             item.label
         );
-        for line in item.lines {
-            if line.len() > 1024 {
-                println!(
-                    "{} …[line clipped]",
-                    &line[..line.floor_char_boundary(1024)]
-                );
-            } else {
-                println!("{line}");
-            }
+        for line in item.display_lines(full_lines) {
+            println!("{line}");
         }
     }
 }
@@ -1211,6 +1281,13 @@ fn print_ls_entries(entries: &[wit::gitops::ops::FileMetadata], long: bool) {
                     entry.name,
                     width = lines_width + 3 + 3
                 );
+            } else if entry.is_symlink {
+                println!(
+                    "{:>width$}  {} [symlink]",
+                    "",
+                    entry.name,
+                    width = lines_width + 6
+                );
             } else if entry.is_binary {
                 println!(
                     "{:>width$}   {}",
@@ -1233,6 +1310,8 @@ fn print_ls_entries(entries: &[wit::gitops::ops::FileMetadata], long: bool) {
         for entry in entries {
             if entry.is_dir {
                 println!("{}/", entry.name);
+            } else if entry.is_symlink {
+                println!("{} [symlink]", entry.name);
             } else {
                 println!("{}", entry.name);
             }
@@ -1253,6 +1332,7 @@ fn print_snapshot_ls(entries: &[DirEntry], long: bool) {
         for entry in entries {
             match entry.kind {
                 EntryKind::Dir => println!("            {}/", entry.name),
+                EntryKind::Symlink => println!("            {} [symlink]", entry.name),
                 EntryKind::Submodule => println!("            {} [submodule]", entry.name),
                 EntryKind::File => {
                     if let Some(size) = entry.size_bytes {
@@ -1272,6 +1352,7 @@ fn print_snapshot_ls(entries: &[DirEntry], long: bool) {
         for entry in entries {
             match entry.kind {
                 EntryKind::Dir => println!("{}/", entry.name),
+                EntryKind::Symlink => println!("{} [symlink]", entry.name),
                 EntryKind::Submodule => println!("{} [submodule]", entry.name),
                 EntryKind::File => println!("{}", entry.name),
             }
@@ -1323,7 +1404,9 @@ fn print_snapshot_tree<S: RepoSnapshot>(
         if relative.is_empty() {
             continue;
         }
-        let label = if long {
+        let label = if entry.kind == EntryKind::Symlink {
+            format!("{relative} [symlink]")
+        } else if long {
             if let Some(size) = entry.size_bytes {
                 format!(
                     "{relative} ({size} B, ~{} tok)",
@@ -1506,15 +1589,14 @@ async fn run_ast(
             },
         ),
     };
-    let (repo, paths) = if matches!(job, AstJob::Symbols(..)) {
+    let (repo, mut paths) = if matches!(job, AstJob::Symbols(..)) {
         let mut args = args.into_iter();
         rg_repo_and_paths(repo, args.next(), args.collect())?
     } else {
         let (repo, path) = resolve_repo_and_optional_path(repo, args, argv)?;
         (repo, path.into_iter().collect())
     };
-    let path = paths.first().cloned();
-    if let Some(path) = &path {
+    if let Some(path) = paths.first() {
         remember_retry_command(argv, &repo, path);
     }
     let mut language_filter = match lang.as_deref() {
@@ -1536,9 +1618,7 @@ async fn run_ast(
         let [entry] = paths.as_slice() else {
             anyhow::bail!("--export requires exactly one Python file");
         };
-        if language_filter.is_some_and(|lang| lang != AstLanguage::Python)
-            || !entry.ends_with(".py")
-        {
+        if language_filter.is_some_and(|lang| lang != AstLanguage::Python) {
             anyhow::bail!("--export requires a Python module ending in .py");
         }
         let ignore = IgnoreMatcher::new(ignore_patterns)?;
@@ -1550,9 +1630,10 @@ async fn run_ast(
                 let repository =
                     open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
                         .await?;
+                let entry = disk_path(&repository, entry, &ignore, false)?;
                 let paths = wit::gitops::ops::sorted_blob_paths(&repository)?;
                 ast::trace_export(
-                    entry,
+                    &entry,
                     &name,
                     max_files,
                     |p| {
@@ -1568,9 +1649,10 @@ async fn run_ast(
             CliSnapshotBackend::Memory => {
                 // The target can be outside the entry module's directory.
                 let snap = memory.open(&repo, branch.as_deref(), &[], true).await?;
+                let entry = memory_path(&snap, entry, &ignore).await?;
                 let snap = &snap;
                 ast::trace_export(
-                    entry,
+                    &entry,
                     &name,
                     max_files,
                     |p| snap.entry(p).is_some_and(|e| e.kind == EntryKind::File),
@@ -1604,10 +1686,61 @@ async fn run_ast(
         }
         return Ok(());
     }
+    let walk = BlobWalkOptions {
+        go_target,
+        path_prefix: None,
+        glob,
+        ignore: ignore_patterns.to_vec(),
+        max_bytes: ast::MAX_AST_SOURCE_BYTES,
+    };
+
+    if matches!(job, AstJob::Query { .. }) && paths.is_empty() && language_filter.is_none() {
+        anyhow::bail!("wit ast query needs --lang LANG unless PATH is a single source file");
+    }
+    let mut scan = ScanReport::new(show_skipped);
+    let source = match CliSnapshotBackend::from_env_or_flag(backend.as_deref())
+        .map_err(anyhow::Error::msg)?
+    {
+        CliSnapshotBackend::Disk => {
+            let repository =
+                open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache)).await?;
+            ScanSource::Disk(repository)
+        }
+        CliSnapshotBackend::Memory => {
+            let index_only = paths.len() > max_files
+                || !ignore_patterns.is_empty()
+                || walk.glob.is_some()
+                || language_filter.is_some();
+            let snap = if paths.is_empty()
+                && let AstJob::Symbols(filter, _) = &job
+                && let Some(name) = filter.hint_name()
+            {
+                let allowed = wit::snapshot::memory_path_filter(&walk)?;
+                let pin = memory.browser(&repo, branch.as_deref(), "").await?;
+                let index = pin
+                    .symbol_index(name, max_files, |p| {
+                        allowed(p)
+                            && AstLanguage::from_path(p).is_some_and(|lang| {
+                                language_filter.is_none_or(|wanted| wanted == lang)
+                            })
+                    })
+                    .await?;
+                scan.candidates_only = index.candidates_only;
+                index.snapshot
+            } else {
+                memory
+                    .open(&repo, branch.as_deref(), &paths, index_only)
+                    .await?
+            };
+            ScanSource::Memory(snap)
+        }
+    };
+    source.resolve_paths(&mut paths, ignore_patterns).await?;
+    let path = paths.first().map(String::as_str);
     let job = match job {
         AstJob::Query { query, .. } => {
             let language = language_filter
-                .or_else(|| path.as_deref().and_then(AstLanguage::from_path))
+                .or_else(|| path.and_then(AstLanguage::from_path))
                 .ok_or_else(|| {
                     anyhow::anyhow!(
                         "wit ast query needs --lang LANG unless PATH is a single source file (supported: {})",
@@ -1619,14 +1752,6 @@ async fn run_ast(
         }
         symbols => symbols,
     };
-    let walk = BlobWalkOptions {
-        go_target,
-        path_prefix: None,
-        glob,
-        ignore: ignore_patterns.to_vec(),
-        max_bytes: ast::MAX_AST_SOURCE_BYTES,
-    };
-
     let accepts = |file: &str| {
         (paths.is_empty()
             || paths
@@ -1637,7 +1762,6 @@ async fn run_ast(
                 AstJob::Query { language, .. } => *language == lang,
             })
     };
-    let mut scan = ScanReport::new(show_skipped);
     let mut excerpts = SourceOutput::default();
     let mut reports: Vec<AstFileReport> = Vec::new();
     let mut parsed = 0usize;
@@ -1682,30 +1806,30 @@ async fn run_ast(
         Ok(true)
     };
 
-    match CliSnapshotBackend::from_env_or_flag(backend.as_deref()).map_err(anyhow::Error::msg)? {
-        CliSnapshotBackend::Disk => {
-            let repository =
-                open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache)).await?;
-            wit::gitops::ops::ensure_search_paths_exist(&repository, &paths)?;
-            walk_text_blobs_with_report(&repository, &walk, accepts, &mut scan, &mut visit)?;
+    match &source {
+        ScanSource::Disk(repository) => {
+            walk_text_blobs_with_report(repository, &walk, accepts, &mut scan, &mut visit)?;
         }
-        CliSnapshotBackend::Memory => {
-            let index_only = paths.len() > max_files
-                || !ignore_patterns.is_empty()
-                || walk.glob.is_some()
-                || language_filter.is_some();
-            let snap = memory
-                .open(&repo, branch.as_deref(), &paths, index_only)
-                .await?;
-            wit::snapshot::ensure_memory_paths_exist(&snap, &paths)?;
+        ScanSource::Memory(snap) => {
             truncated =
-                walk_memory_with_report(&snap, &walk, accepts, max_files, &mut scan, &mut visit)
+                walk_memory_with_report(snap, &walk, accepts, max_files, &mut scan, &mut visit)
                     .await?;
         }
     }
 
     scan.warn("--max-files");
-    if let Some(path) = &path
+    if scan.candidates_only
+        && let AstJob::Symbols(filter, _) = &job
+        && let Some(name) = filter.hint_name()
+    {
+        // Keep all regex matches, but surface an exact definition first.
+        reports.retain(|r| !r.symbols.is_empty());
+        for report in &mut reports {
+            report.symbols.sort_by_key(|symbol| symbol.name != name);
+        }
+        reports.sort_by_key(|r| r.symbols[0].name != name);
+    }
+    if let Some(path) = path
         && reports.is_empty()
         && AstLanguage::from_path(path).is_none()
         && !path.contains('/')
@@ -1733,7 +1857,7 @@ async fn run_ast(
         for report in &reports {
             match &job {
                 AstJob::Symbols(..) => {
-                    if report.symbols.is_empty() && path.as_deref() != Some(report.path.as_str()) {
+                    if report.symbols.is_empty() && path != Some(report.path.as_str()) {
                         continue;
                     }
                     let language =
@@ -1967,7 +2091,11 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     let repository =
                         open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
                             .await?;
-                    wit::gitops::ops::ensure_repo_path_exists(&repository, path.as_deref())?;
+                    let ignore = IgnoreMatcher::new(&ignore_patterns)?;
+                    let path = path
+                        .as_deref()
+                        .map(|p| disk_path(&repository, p, &ignore, true))
+                        .transpose()?;
                     let limit = if full { 0 } else { tree_max_lines() };
                     match wit::gitops::ops::tree_overview(
                         &repository,
@@ -2000,6 +2128,13 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     let snap = memory
                         .open(&repo, branch.as_deref(), path.as_slice(), true)
                         .await?;
+                    let path = match path {
+                        Some(path) => Some(
+                            memory_path(&snap, &path, &IgnoreMatcher::new(&ignore_patterns)?)
+                                .await?,
+                        ),
+                        None => None,
+                    };
                     print_snapshot_tree(
                         snap.as_ref(),
                         path.as_deref(),
@@ -2033,7 +2168,11 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     let repository =
                         open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
                             .await?;
-                    wit::gitops::ops::ensure_repo_path_exists(&repository, path.as_deref())?;
+                    let ignore = IgnoreMatcher::new(&ignore_patterns)?;
+                    let path = path
+                        .as_deref()
+                        .map(|p| disk_path(&repository, p, &ignore, true))
+                        .transpose()?;
                     let entries =
                         list_dir_with_ignore(&repository, path.as_deref(), long, &ignore_patterns)?;
                     drop(repository);
@@ -2050,6 +2189,13 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     let snap = pin
                         .listing(path.as_deref().unwrap_or_default(), 1, usize::MAX)
                         .await?;
+                    let path = match path {
+                        Some(path) => Some(
+                            memory_path(&snap, &path, &IgnoreMatcher::new(&ignore_patterns)?)
+                                .await?,
+                        ),
+                        None => None,
+                    };
                     let entries = snap
                         .list(path.as_deref())
                         .map_err(|err| anyhow::anyhow!(err))?;
@@ -2143,7 +2289,7 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     let repository =
                         open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
                             .await?;
-                    read_file_with_ignore(&repository, &path, &ignore_patterns)?
+                    disk_file(&repository, &path, &ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
                     memory_file(memory, &repo, branch.as_deref(), &path, &ignore_patterns).await?
@@ -2182,6 +2328,7 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
             word_regexp,
             invert_match,
             function_context,
+            full_lines,
             pair_tests,
             go_target,
             show_skipped,
@@ -2236,18 +2383,13 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
             }
             opts.go_target = go_target;
             opts.function_context = function_context;
+            opts.full_lines = full_lines;
             let pair = pair_tests
                 .then(|| Pair::new(pattern.as_deref().unwrap_or_default()))
                 .transpose()
                 .map_err(anyhow::Error::msg)?;
             if let Some(max_count) = max_count {
                 opts = opts.max_count(max_count);
-            }
-
-            #[allow(clippy::large_enum_variant)]
-            enum RgSource {
-                Disk(CachedRead),
-                Memory(session::Snapshot),
             }
 
             let source = match CliSnapshotBackend::from_env_or_flag(backend.as_deref())
@@ -2257,8 +2399,7 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     let repository =
                         open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
                             .await?;
-                    wit::gitops::ops::ensure_search_paths_exist(&repository, &opts.paths)?;
-                    RgSource::Disk(repository)
+                    ScanSource::Disk(repository)
                 }
                 CliSnapshotBackend::Memory => {
                     let index_only = files
@@ -2270,18 +2411,20 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     let snap = memory
                         .open(&repo, branch.as_deref(), &opts.paths, index_only)
                         .await?;
-                    wit::snapshot::ensure_memory_paths_exist(&snap, &opts.paths)?;
-                    RgSource::Memory(snap)
+                    ScanSource::Memory(snap)
                 }
             };
 
+            source.resolve_paths(&mut opts.paths, &opts.ignore).await?;
             let Some(pattern) = pattern else {
                 let paths: Vec<_> = match &source {
-                    RgSource::Disk(repository) => wit::gitops::ops::sorted_blob_paths(repository)?
-                        .into_iter()
-                        .map(|(path, _)| path)
-                        .collect(),
-                    RgSource::Memory(snap) => snap
+                    ScanSource::Disk(repository) => {
+                        wit::gitops::ops::sorted_blob_paths(repository)?
+                            .into_iter()
+                            .map(|(path, _)| path)
+                            .collect()
+                    }
+                    ScanSource::Memory(snap) => snap
                         .walk_entries()
                         .into_iter()
                         .filter(|entry| entry.kind == EntryKind::File)
@@ -2315,10 +2458,10 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     Ok(true)
                 };
                 match &source {
-                    RgSource::Disk(repo) => {
+                    ScanSource::Disk(repo) => {
                         walk_text_blobs_with_report(repo, &walk, accepts, &mut report, visit)?
                     }
-                    RgSource::Memory(snap) => {
+                    ScanSource::Memory(snap) => {
                         walk_memory_with_report(
                             snap,
                             &walk,
@@ -2334,15 +2477,15 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                 if items.is_empty() {
                     eprintln!("note: no matching identifier in supported source files");
                 }
-                print_snippets(items);
+                print_snippets(items, full_lines);
                 report.warn("--max-count");
                 return Ok(());
             }
             let result = match &source {
-                RgSource::Disk(repository) => {
+                ScanSource::Disk(repository) => {
                     grep_repo_with_report(repository, &pattern, &opts, &mut report)?
                 }
-                RgSource::Memory(snap) => {
+                ScanSource::Memory(snap) => {
                     grep_memory_with_report(snap, &pattern, &opts, &mut report).await?
                 }
             };
@@ -2407,8 +2550,8 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     if long_format {
                         for file in &files {
                             let content = match &source {
-                                RgSource::Disk(repository) => read_file(repository, file).ok(),
-                                RgSource::Memory(snap) => {
+                                ScanSource::Disk(repository) => read_file(repository, file).ok(),
+                                ScanSource::Memory(snap) => {
                                     read_memory_text(snap, file, &[]).await.ok()
                                 }
                             };
@@ -2453,7 +2596,7 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     let repository =
                         open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
                             .await?;
-                    read_file_with_ignore(&repository, &path, &ignore_patterns)?
+                    disk_file(&repository, &path, &ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
                     memory_file(memory, &repo, branch.as_deref(), &path, &ignore_patterns).await?
@@ -2496,7 +2639,7 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     let repository =
                         open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
                             .await?;
-                    read_file_with_ignore(&repository, &path, &effective_ignore_patterns)?
+                    disk_file(&repository, &path, &effective_ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
                     memory_file(
@@ -2540,7 +2683,7 @@ async fn execute(cli: WitCli, argv: Vec<String>, memory: &Memory) -> anyhow::Res
                     let repository =
                         open_disk_repo(&repo, branch.as_deref(), repo_cache_mode(refresh_cache))
                             .await?;
-                    read_file_with_ignore(&repository, &path, &ignore_patterns)?
+                    disk_file(&repository, &path, &ignore_patterns)?
                 }
                 CliSnapshotBackend::Memory => {
                     memory_file(memory, &repo, branch.as_deref(), &path, &ignore_patterns).await?

@@ -453,6 +453,9 @@ const memorySources = [
   read("crates/wit/src/snapshot/branches.rs"),
   read("crates/wit-snapshot/src/memory.rs"),
   read("crates/wit-snapshot/src/memory/browse.rs"),
+  read("crates/wit-snapshot/src/memory/browse/locate.rs"),
+  read("crates/wit-snapshot/src/memory/links.rs"),
+  read("crates/wit-snapshot/src/symlink.rs"),
   read("crates/wit-snapshot/src/memory/files.rs"),
   body(cliRel, cli, "open_memory_snapshot\\(", "open_memory_snapshot"),
 ].map(stripComments);

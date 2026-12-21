@@ -159,6 +159,10 @@ wit ast symbols --source --name '^(should_strip_auth|get_auth_from_url)$' psf/re
 wit rg --heading -C 2 'should_strip_auth' psf/requests src/requests/sessions.py
 ```
 
+If you know a function name but have no file path, try
+`wit ast symbols --name '^tcp_sendmsg_locked$' torvalds/linux`.
+[Large repository lookups](#ast-symbols) can be partial.
+
 Use `--ref SHA` from the first result to keep later reads on that commit.
 For repeated wide scans, the default disk cache can be faster. See the
 [agent evaluation](benchmarks/navigation/README.md) for measurements.
@@ -233,6 +237,12 @@ one `wit_search_code` call, for example `{"snapshot_id":"owner/repo@main",
 each expression comes before repeats. Both groups retain file and line
 order. The default page holds up to 20 hits with two context lines.
 
+- For a definition in an unknown file, pass `name: "^identifier$"` to
+  `wit_ast` without `path`. If `coverage.candidates_only` is true, Wit
+  checked likely files at the requested commit. A miss is inconclusive.
+- `wit_search_code` and `wit_context` mark cuts on long lines with `[…]`.
+  Use `wit_read` for original source. An explicit symlink path returns
+  the destination's path, blob and line numbers.
 - `coverage.query_status` follows input order for multi-query searches.
   `matched` means a hit appeared on this or a previous page. `pending`
   means its first hit is still ahead. `no_match` means a complete scan
@@ -762,6 +772,20 @@ Omit `--source` for an outline or add `--json` to the outline for metadata.
 The supported languages are Rust, Python, JavaScript, TypeScript, TSX, Go,
 Java and C. Use `rg` for other languages and for references.
 
+If you only know a name, try an exact lookup with no path.
+
+```bash
+wit ast symbols --backend memory --name '^tcp_sendmsg_locked$' torvalds/linux \
+  --ref 64d0b2eb8742862beb59c400a33fafcf924f1165
+```
+
+This finds `net/ipv4/tcp.c:1122-1467`. On large repositories the authenticated
+memory backend can ask GitHub code search for candidate paths. Wit parses
+those files at the requested commit. GitHub indexes the default branch, so
+older definitions, renamed files or unindexed code can be missing. Check
+stderr before claiming absence. Pass a file or directory for a scoped scan.
+See the [pinned replay](benchmarks/navigation/README.md#finding-and-citing-evidence-on-21-december-2026).
+
 For a Python public API, pass one entry module and an exact name. For example,
 this command follows Flask's public binding to its helper at the same commit.
 
@@ -798,6 +822,25 @@ inspect them directly if needed. Wit does not run a compiler, resolve
 the package graph or check whether the OS and CPU pair can be built.
 
 ### rg
+
+Wit shows long lines around the first match and marks cuts with `[…]`.
+The default excerpt uses about 240 bytes of source. If a match alone is
+longer, Wit shows both ends. Add `--full-lines` for byte-for-byte comparison
+with the original search output. Counts and line numbers stay the same.
+
+```bash
+wit rg --backend memory -m 1 -- '--bs-backdrop-zindex:' twbs/bootstrap dist/css/bootstrap.min.css
+wit rg --backend memory 'hack/make-rules/test[.]sh' kubernetes/kubernetes Makefile
+```
+
+The second command follows `Makefile` to `build/root/Makefile`. Across
+reads, listings and searches, explicit paths follow relative Git links
+within the same commit. Cite the destination. `ls` marks links with
+`[symlink]`. Broad searches scan each ordinary path once and skip link
+text. Explicit aliases, intermediate links and destinations respect
+exclusions. For a linked directory, filter its descendants by their
+destination paths. Broken links, cycles and links outside the repository
+fail explicitly.
 
 To check a rule against a test, use `--pair-tests` with **one exact,
 case-sensitive identifier**. A single lookup shows Flask's disabled
@@ -868,6 +911,7 @@ and `!*.rs` to exclude Rust files. Invalid patterns report an error.
 | `-v` | `--invert-match` | Show non-matching lines |
 | `-m` | `--max-count` | Maximum matches to show; omit for unlimited, use `0` for no matches |
 | `-W` | `--function-context` | Show the enclosing function or method with its line range |
+|      | `--full-lines` | Show whole lines, including long matches and context |
 |      | `--pair-tests` | Pair one identifier with production and test excerpts |
 |      | `--go-target OS[/ARCH]` | Search production Go files for the target |
 |      | `--show-skipped` | List skipped files and reasons on stderr |

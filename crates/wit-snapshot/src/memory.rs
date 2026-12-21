@@ -7,8 +7,9 @@
 mod browse;
 #[cfg(feature = "http")]
 mod files;
+mod links;
 #[cfg(feature = "http")]
-pub use browse::MemoryPin;
+pub use browse::{MemoryPin, SymbolIndex};
 
 use crate::{
     DirEntry, EntryKind, FileContent, RepoSnapshot, SnapshotBackend, SnapshotError,
@@ -276,6 +277,10 @@ pub struct MemorySnapshot<C> {
     provenance: SnapshotProvenance,
     /// Full repository-relative paths → node metadata (files and directories).
     nodes: BTreeMap<String, TreeNode>,
+    /// Explicit links resolved while constructing a shallow snapshot.
+    followed: BTreeMap<String, links::Destination>,
+    /// A session may retain ancestors for navigation, never as link targets.
+    scope: Option<String>,
     blobs: Arc<Mutex<BlobCache>>,
 }
 
@@ -298,6 +303,7 @@ impl<C> MemorySnapshot<C> {
             Some(_) => {}
         }
         let prefix = format!("{dir}/");
+        self.followed.clear();
         self.nodes.retain(|path, _| {
             path == &dir
                 || path.starts_with(&prefix)
@@ -305,6 +311,7 @@ impl<C> MemorySnapshot<C> {
                     .strip_prefix(path.as_str())
                     .is_some_and(|s| s.starts_with('/'))
         });
+        self.scope = Some(dir);
         Ok(())
     }
 
@@ -320,6 +327,8 @@ impl<C> MemorySnapshot<C> {
             limits,
             provenance,
             nodes,
+            followed: BTreeMap::new(),
+            scope: None,
             blobs: Arc::new(Mutex::new(BlobCache::new(budget))),
         }
     }
@@ -380,7 +389,7 @@ where
     /// A caller-specific byte cap, like blob_text_by_sha, using the path
     /// index instead of a linear walk to recover each blob's declared size.
     pub async fn read_limited(&self, path: &str, max_bytes: u64) -> SnapshotResult<FileContent> {
-        let path = normalize_repo_path(path);
+        let path = self.resolve_path(path).await?;
         if path.is_empty() {
             return Err(SnapshotError::NotAFile(
                 "path must identify a file".to_string(),
@@ -527,7 +536,7 @@ where
     type Snapshot = MemorySnapshot<C>;
 
     async fn open(&self, repo: &str, branch: Option<&str>) -> SnapshotResult<Self::Snapshot> {
-        let provenance = self.resolve(repo, branch).await?;
+        let (provenance, _) = self.resolve(repo, branch).await?;
         self.open_tree(provenance, None).await
     }
 }
@@ -537,7 +546,7 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
         &self,
         repo: &str,
         branch: Option<&str>,
-    ) -> SnapshotResult<SnapshotProvenance> {
+    ) -> SnapshotResult<(SnapshotProvenance, Option<u64>)> {
         let (owner, name) = split_owner_repo(repo)?;
         let owner_repo = format!("{owner}/{name}");
 
@@ -592,15 +601,18 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
         } else {
             commit_sha.clone()
         };
-        Ok(SnapshotProvenance {
-            repo: owner_repo,
-            requested_ref: requested,
-            resolved_ref,
-            commit_sha,
-            tree_sha,
-            backend: "memory".into(),
-            cache_state: "memory".into(),
-        })
+        Ok((
+            SnapshotProvenance {
+                repo: owner_repo,
+                requested_ref: requested,
+                resolved_ref,
+                commit_sha,
+                tree_sha,
+                backend: "memory".into(),
+                cache_state: "memory".into(),
+            },
+            repo_meta.size,
+        ))
     }
 
     async fn fetch_tree(
@@ -692,6 +704,7 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
                 path = format!("{prefix}/{path}");
             }
             let kind = match entry.type_.as_str() {
+                "blob" if is_link(&entry.mode) => EntryKind::Symlink,
                 "blob" => EntryKind::File,
                 "tree" => EntryKind::Dir,
                 "commit" => EntryKind::Submodule,
@@ -728,6 +741,8 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             limits: self.limits.clone(),
             provenance,
             nodes,
+            followed: BTreeMap::new(),
+            scope: None,
             blobs: Arc::new(Mutex::new(BlobCache::new(self.limits.memory_budget_bytes))),
         })
     }
@@ -811,7 +826,7 @@ where
 
         let mut entries = Vec::new();
         for (full_path, node) in &self.nodes {
-            if node.kind != EntryKind::File {
+            if !matches!(node.kind, EntryKind::File | EntryKind::Symlink) {
                 continue;
             }
             if wit_contracts::paths::relative(full_path.as_bytes(), base.as_bytes()).is_none() {
@@ -819,7 +834,7 @@ where
             }
             entries.push(TreeEntry {
                 path: full_path.clone(),
-                kind: EntryKind::File,
+                kind: node.kind,
                 blob_sha: Some(node.sha.clone()),
                 size_bytes: node.size,
             });
@@ -840,6 +855,7 @@ where
 struct RepoMeta {
     private: bool,
     default_branch: String,
+    size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -873,7 +889,14 @@ struct GitTreeEntry {
     type_: String,
     #[serde(alias = "oid")]
     sha: String,
+    #[serde(default)]
+    mode: serde_json::Value,
     size: Option<u64>,
+}
+
+fn is_link(mode: &serde_json::Value) -> bool {
+    // REST uses an octal string, GraphQL TreeEntry.mode an integer.
+    mode == "120000" || matches!(mode.as_u64(), Some(0o120000 | 120000))
 }
 
 #[derive(Debug, Deserialize)]
@@ -915,8 +938,10 @@ pub fn snapshot_from_tree_json<C: GitHubHttpClient + 'static>(
             continue;
         }
         let kind = match entry.type_.as_str() {
+            "blob" if is_link(&entry.mode) => EntryKind::Symlink,
             "blob" => EntryKind::File,
             "tree" => EntryKind::Dir,
+            "commit" => EntryKind::Submodule,
             _ => continue,
         };
         let mut ancestor = String::new();

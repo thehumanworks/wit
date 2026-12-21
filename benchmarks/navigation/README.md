@@ -333,6 +333,69 @@ WIT_BEFORE=/path/to/v0.1.81 WIT_AFTER=/path/to/wit \
   NODE_PATH="$work/node_modules" node benchmarks/navigation/pins.cjs
 ```
 
+## Finding and citing evidence on 21 December 2026
+
+Three independent GPT-6.3 Astra agents at medium reasoning effort used
+one CLI each. All six answers had to include a path and line or range at
+the specified commit. Each agent had up to three calls per question, a
+1,200-token terminal view per call and permission to filter stdout locally.
+The Wit agents used the public memory backend. No agent cloned a repository.
+
+| Tool | Correct on first call | Correct within budget | CLI calls |
+| --- | ---: | ---: | ---: |
+| GitHub CLI | 3/6 | 6/6 | 12 |
+| Wit v0.1.82 | 4/6 | 6/6 | 9 |
+| Updated Wit | 6/6 | 6/6 | 6 |
+
+The questions asked for two function ranges, the Kubernetes unit test
+invocation, Git's release note title, Bootstrap's backdrop layer and the
+Select2 module name and dependencies. The two links accounted for all
+three saved Wit calls. Both Wit agents guessed the two function paths.
+These are observations from one run per tool. The tasks were chosen to
+exercise known failure cases, so the first-call rates do not predict
+performance on arbitrary repositories.
+
+The [fixed replay](evidence.cjs) tests the missing-path case explicitly.
+With only a name and commit, v0.1.82 hit GitHub's recursive tree limit on
+both repositories. Updated Wit returned [Linux's `tcp_sendmsg_locked`](https://github.com/torvalds/linux/blob/64d0b2eb8742862beb59c400a33fafcf924f1165/net/ipv4/tcp.c#L1122-L1467)
+and [Rust's `parse_fn_params`](https://github.com/rust-lang/rust/blob/47a8f579a69d8698076118bb70e11452ce91d6b3/compiler/rustc_parse/src/parser/function.rs#L687-L730)
+in one call each. Both ranges matched a separate file-scoped lookup.
+The two results took 175 output tokens combined, including warnings that
+coverage was partial. `gh search code` followed by a scoped v0.1.82 lookup
+took 228 tokens and was faster in this run. The search index can change.
+
+For [Kubernetes](https://github.com/kubernetes/kubernetes/blob/5a0d3e2fd9a437f38c0243f8f8c0dc8c726d3086/build/root/Makefile#L192),
+[Git](https://github.com/git/git/blob/be38539fbd77a80afb21fa2096ac8d85c762a077/Documentation/RelNotes/2.98.0.adoc#L1)
+and [Node.js](https://github.com/nodejs/node/blob/eedb6cb1f821b44853d102f4a759d494b4fa1afc/deps/v8/third_party/ittapi/CMakeLists.txt#L7),
+the old CLI returned an empty result for the requested link and direct
+MCP reported complete coverage with no hits. Updated Wit found all three
+lines and cited their destinations. A raw `gh api` read piped to `rg`
+returned the line faster but omitted the destination path.
+
+For each minified file the replay asks for one matching line. Bytes count
+stdout. Tokens count stdout and stderr with `o200k_base` before any terminal
+clipping. The `gh` pipeline uses `rg -o` with up to 100 surrounding characters
+on each side of each match. It omits the path and commit from the output.
+
+| File | v0.1.82 bytes | New bytes | v0.1.82 tokens | New tokens | `gh` pipeline tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Bootstrap CSS](https://github.com/twbs/bootstrap/blob/6e1f75f420f68e1d52733b8e407fc7c3766c9dba/dist/css/bootstrap.min.css#L5) | 232,596 | 280 | 67,718 | 142 | 75 |
+| [Select2 JS](https://github.com/select2/select2/blob/45f2b83ceed5231afa7b3d5b12b58ad335edd82e/dist/js/select2.min.js#L2) | 70,835 | 276 | 21,762 | 120 | 365 |
+
+`--full-lines` reproduced both previous outputs byte for byte. Separate
+`wit_search_code` calls with zero context lines and one result failed the
+default 65,536-byte budget on v0.1.82. The new structured pages were 845
+and 849 bytes respectively in direct MCP and Code Mode. The excerpt still
+showed Bootstrap's `1050` value and Select2's module name.
+
+To rerun the CLI comparisons, use Node, `js-tiktoken`, `rg` and GitHub CLI
+with access to GitHub code search. All Wit calls use memory mode.
+
+```bash
+WIT_BEFORE=/path/to/v0.1.82 WIT_AFTER=/path/to/wit \
+  NODE_PATH="$work/node_modules" node benchmarks/navigation/evidence.cjs
+```
+
 ## What to pursue next
 
 Keep the small set of familiar commands. Prioritize scoped reads and compact

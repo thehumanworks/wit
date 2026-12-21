@@ -18,6 +18,8 @@ pub struct SnapshotProvenance {
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
     File,
+    /// Git mode 120000. Only explicit paths follow links.
+    Symlink,
     Dir,
     /// A gitlink at this commit. Never read or descend into another repository.
     Submodule,

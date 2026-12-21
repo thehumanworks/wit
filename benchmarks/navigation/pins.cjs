@@ -89,7 +89,8 @@ function roots() {
   ]) {
     const tree = JSON.parse(run('gh', ['api', 'repos/' + repo + '/git/trees/' + ref]).stdout);
     assert.equal(tree.truncated, false);
-    const expected = tree.tree.map(e => e.path + ({tree:'/', blob:'', commit:' [submodule]'})[e.type]).sort();
+    const expected = links => tree.tree.map(e => e.path + (links && e.mode === '120000'
+      ? ' [symlink]' : ({tree:'/', blob:'', commit:' [submodule]'})[e.type])).sort();
     const args = ['ls', repo, '--ref', ref];
     const old = run(before, args, '', true);
     const current = run(after, args);
@@ -99,9 +100,9 @@ function roots() {
         continue;
       }
       assert(result.stderr.includes(ref));
-      assert.deepEqual(result.stdout.trimEnd().split('\n').sort(), expected);
+      assert.deepEqual(result.stdout.trimEnd().split('\n').sort(), expected(result === current));
     }
-    console.log(repo, { before: old.status ? 'too large' : expected.length, after: expected.length });
+    console.log(repo, { before: old.status ? 'too large' : tree.tree.length, after: tree.tree.length });
   }
 }
 

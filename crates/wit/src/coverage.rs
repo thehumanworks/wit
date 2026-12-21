@@ -35,6 +35,10 @@ pub enum QueryStatus {
 pub struct Coverage {
     /// False if results remain, the scan stopped early, or files were skipped.
     pub complete: bool,
+    /// Only GitHub code search candidates were checked at the pinned commit.
+    /// Narrow by path for an exhaustive scan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub candidates_only: bool,
     pub skipped_files: usize,
     pub oversized: usize,
     /// Includes non-UTF-8 blobs.
@@ -57,6 +61,9 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+pub(crate) const CANDIDATE_NOTE: &str =
+    "GitHub candidates only. Absence is inconclusive. Narrow by path.";
+
 /// Share the reason list in CLI and compact MCP text. Stay quiet about
 /// filters that did not cause any gaps in this particular scan.
 pub(crate) fn reasons(oversized: u64, binary: u64, build: u64) -> String {
@@ -74,6 +81,7 @@ pub(crate) fn reasons(oversized: u64, binary: u64, build: u64) -> String {
 
 #[derive(Default)]
 pub struct ScanReport {
+    pub candidates_only: bool,
     oversized: usize,
     binary: usize,
     unknown_build: usize,
@@ -114,20 +122,26 @@ impl ScanReport {
 
     pub(crate) fn coverage(&self, has_more: bool, delivered: usize) -> Coverage {
         let skipped_files = self.oversized + self.binary + self.unknown_build;
-        let complete = wit_contracts::rg::complete(has_more, self.stopped, skipped_files);
+        let complete = wit_contracts::ast::exhaustive(
+            wit_contracts::rg::complete(has_more, self.stopped, skipped_files),
+            self.candidates_only,
+        );
         let mut query_status = Vec::new();
         if self.first_hits.len() > 1 {
             for rank in &self.first_hits {
                 query_status.push(match rank {
                     Some(index) if *index < delivered => QueryStatus::Matched,
                     Some(_) => QueryStatus::Pending,
-                    None if skipped_files > 0 || self.stopped => QueryStatus::Unknown,
+                    None if skipped_files > 0 || self.stopped || self.candidates_only => {
+                        QueryStatus::Unknown
+                    }
                     None => QueryStatus::NoMatch,
                 });
             }
         }
         Coverage {
             complete,
+            candidates_only: self.candidates_only,
             skipped_files,
             oversized: self.oversized,
             binary: self.binary,
@@ -141,6 +155,9 @@ impl ScanReport {
 
     /// Keep stdout suitable for piping, even when the result is empty.
     pub fn warn(&self, limit: &str) {
+        if self.candidates_only {
+            eprintln!("warning: incomplete search. {CANDIDATE_NOTE}");
+        }
         let skipped = self.oversized + self.binary + self.unknown_build;
         if wit_contracts::rg::complete(false, self.stopped, skipped) {
             return;

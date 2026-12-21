@@ -136,6 +136,41 @@ pub fn windows(hits: &[usize], total: usize, limit: usize, before: usize, after:
     Some(w)
 }
 
+/// Byte intervals [lo, left) and [right, hi) for one regex match. Leave
+/// the hit intact and centre it, shifting inwards near either edge. For a
+/// hit wider than the entire budget, show its two ends and mark the gap.
+/// The caller rounds cuts to UTF-8 boundaries before rendering.
+pub fn excerpt(total: usize, start: usize, end: usize, width: usize)
+    -> (out: Option<(usize, usize, usize, usize)>)
+    ensures
+        out.is_some() <==> start <= end <= total,
+        match out {
+            None => true,
+            Some((lo, left, right, hi)) => {
+                &&& lo <= left <= right <= hi <= total
+                &&& lo <= start <= end <= hi
+                &&& left - lo + hi - right == crate::lines::smaller(width as int, total as int)
+                &&& end - start <= width ==> left == right == hi
+                &&& end - start <= width ==> lo == 0 || hi == total ||
+                    start - lo == (width - (end - start)) / 2
+                &&& end - start > width ==> lo == start && hi == end && left < right
+                    && left - lo == width / 2
+            },
+        },
+{
+    if start > end || end > total { return None; }
+    if total <= width { return Some((0, total, total, total)); }
+    let len = end - start;
+    if len > width {
+        let half = width / 2;
+        return Some((start, start + half, end - (width - half), end));
+    }
+    let padding = (width - len) / 2;
+    let lo = crate::lines::head(start.saturating_sub(padding), total - width);
+    let hi = lo + width;
+    Some((lo, hi, hi, hi))
+}
+
 /// A negative answer requires both full scan coverage and a final page.
 pub fn complete(has_more: bool, stopped: bool, skipped: usize) -> (yes: bool)
     ensures yes <==> !has_more && !stopped && skipped == 0,

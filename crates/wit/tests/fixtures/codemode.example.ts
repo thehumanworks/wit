@@ -55,6 +55,8 @@ async function inspectRepository(): Promise<string> {
     name: "^OperationDescriptor$",
     mode: "symbols",
   });
+  const candidatesOnly: boolean | undefined = definitions.coverage?.candidates_only;
+  void candidatesOnly;
   const firstPath: string | undefined = definitions.items[0]?.path ?? search.items[0]?.path ?? listing.items[0]?.path;
   const firstLine: number | undefined = definitions.items[0]?.start_line ?? search.items[0]?.match_line;
 

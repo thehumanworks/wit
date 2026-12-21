@@ -192,6 +192,9 @@ pub fn agent_text(value: &Value) -> String {
         }
         if coverage["complete"] == false {
             let mut gaps = Vec::new();
+            if coverage["candidates_only"] == true {
+                gaps.push(crate::coverage::CANDIDATE_NOTE.into());
+            }
             if has_more == Some(Value::Bool(true)) {
                 gaps.push("more results available".to_string());
             }
@@ -414,25 +417,10 @@ fn render_item(item: &Map<String, Value>) -> Vec<String> {
         head.push(rest);
     }
     let mut out = vec![head.join("  ")];
-    out.extend(render_lines(&lines).into_iter().map(clip_snippet_line));
+    // Search and context lines already have match-centred excerpts.
+    // Prefix clipping here can hide later hits from a merged window.
+    out.extend(render_lines(&lines));
     out
-}
-
-/// Search and context snippets are for finding code, not reading it, and generated files (API
-/// specs, vendored bundles) put tens of kilobytes on one line. A long line is cut, and the cut is
-/// marked so the agent can read the full line with wit_read.
-const MAX_SNIPPET_LINE_CHARS: usize = 300;
-
-fn clip_snippet_line(line: String) -> String {
-    let total = line.chars().count();
-    if total <= MAX_SNIPPET_LINE_CHARS {
-        return line;
-    }
-    let kept: String = line.chars().take(MAX_SNIPPET_LINE_CHARS).collect();
-    format!(
-        "{kept} …[+{} chars; wit_read shows the full line]",
-        total - MAX_SNIPPET_LINE_CHARS
-    )
 }
 
 fn render_lines(lines: &[Value]) -> Vec<String> {
@@ -566,18 +554,11 @@ mod tests {
     }
 
     #[test]
-    fn long_snippet_lines_are_clipped() {
-        let long = "x".repeat(350);
+    fn long_line_excerpts_keep_late_hits_in_the_text_view() {
+        let line = format!("{}[…]{} second hit", "x".repeat(220), "y".repeat(120));
         let value = json!({"items": [{"path": "a.json", "start_line": 1, "end_line": 1,
-            "lines": [{"line_number": 1, "text": long}]}]});
-        let text = agent_text(&value);
-        assert!(
-            text.ends_with(&format!(
-                "1: {} …[+53 chars; wit_read shows the full line]",
-                "x".repeat(297)
-            )),
-            "{text}"
-        );
+            "lines": [{"line_number": 1, "text": line}]}]});
+        assert!(agent_text(&value).ends_with(&format!("1: {line}")));
     }
 
     #[test]

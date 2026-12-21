@@ -18,21 +18,21 @@ pub(super) fn request(
     let mut root = "oid";
     for (i, path) in paths.iter().enumerate() {
         if path.is_empty() {
-            root = "oid entries{name type oid size}";
+            root = "oid entries{name type mode oid size}";
             continue;
         }
         // Only locally generated indices enter the query. All user input is data.
         write!(args, ",$p{i}:String!").unwrap();
         write!(
             fields,
-            " f{i}:file(path:$p{i}){{object{{... on Blob{{oid byteSize {content}}} ... on Tree{{oid entries{{name type oid size}}}}}}}}"
+            " f{i}:file(path:$p{i}){{mode object{{... on Blob{{oid byteSize {content}}} ... on Tree{{oid entries{{name type mode oid size}}}}}}}}"
         )
         .unwrap();
         variables[format!("p{i}")] = json!(path);
     }
     let query = format!(
         "query($owner:String!,$name:String!,$rev:String!{args}) {{
-      repository(owner:$owner,name:$name) {{ isPrivate object(expression:$rev) {{
+      repository(owner:$owner,name:$name) {{ isPrivate diskUsage object(expression:$rev) {{
         ... on Commit {{ oid tree {{ {root} }} {fields} }}
       }} }}
     }}"
@@ -94,8 +94,26 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             && let Some(commit) = checked_commit(&body, reference, repo)?
         {
             if !paths.is_empty()
-                && let Some(snapshot) = self.decode_files(repo, reference, paths, commit)?
+                && let Some(mut snapshot) = self.decode_files(repo, reference, paths, commit)?
             {
+                let links: Vec<_> = paths
+                    .iter()
+                    .filter(|path| {
+                        snapshot
+                            .nodes
+                            .get(*path)
+                            .is_some_and(|n| n.kind == EntryKind::Symlink)
+                    })
+                    .cloned()
+                    .collect();
+                if !links.is_empty() {
+                    if include_text {
+                        self.follow_direct_files(&mut snapshot, &links).await?;
+                    }
+                    self.resolved_pin(snapshot.provenance.clone())
+                        .extend(&mut snapshot, links)
+                        .await?;
+                }
                 return Ok(snapshot);
             }
             // Tree.entries is one level deep. For a nested directory the
@@ -109,14 +127,119 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             } else {
                 None
             };
-            return self
-                .open_tree(provenance(commit, repo, reference), subtree)
-                .await;
+            let provenance = provenance(commit, repo, reference);
+            if subtree.is_some() || paths.is_empty() {
+                return self.open_tree(provenance, subtree).await;
+            }
+            // Commit.file may be null when a directory component is a
+            // symlink. Resolve from this commit, never a moving branch.
+            return self.select_at(provenance, paths).await;
         }
         if !scoped || paths.is_empty() {
             return self.open(repo, branch).await;
         }
-        let provenance = self.resolve(repo, branch).await?;
+        self.select_at(self.resolve(repo, branch).await?.0, paths)
+            .await
+    }
+
+    /// A known link blob and an ordinary file at its literal destination
+    /// need only two Commit.file batches, independent of directory depth.
+    /// Leave directories, chains and incomplete responses to the tree walk.
+    async fn follow_direct_files(
+        &self,
+        view: &mut MemorySnapshot<C>,
+        links: &[String],
+    ) -> SnapshotResult<()> {
+        let mut targets = Vec::new();
+        let mut aliases = Vec::new();
+        {
+            let cache = view
+                .blobs
+                .lock()
+                .map_err(|_| SnapshotError::Other("blob cache lock poisoned".into()))?;
+            for alias in links {
+                let Some(blob) = cache.get(&view.nodes[alias].sha) else {
+                    continue;
+                };
+                let Ok(text) = std::str::from_utf8(&blob) else {
+                    continue;
+                };
+                if let Some(path) = crate::SymlinkPath::direct_file(alias, text)? {
+                    if !view.nodes.contains_key(&path) && !targets.contains(&path) {
+                        targets.push(path.clone());
+                    }
+                    aliases.push((alias, path));
+                }
+            }
+        }
+        if !targets.is_empty()
+            && let Some(nodes) = self
+                .pinned_files(&view.provenance, &targets, true, &view.blobs)
+                .await?
+        {
+            view.nodes.extend(
+                nodes
+                    .into_iter()
+                    .filter(|(path, node)| targets.contains(path) && node.kind == EntryKind::File),
+            );
+        }
+        for (alias, path) in aliases {
+            if view
+                .nodes
+                .get(&path)
+                .is_some_and(|node| node.kind == EntryKind::File)
+            {
+                view.followed.insert(
+                    alias.clone(),
+                    links::Destination {
+                        path,
+                        via: vec![alias.clone()],
+                    },
+                );
+            }
+        }
+        if view.nodes.len() > self.limits.max_tree_entries {
+            return Err(SnapshotError::OversizedTree(
+                "too many link destinations".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Share candidate and link verification. Never accept metadata for
+    /// a different commit or root, even when a named branch has advanced.
+    pub(super) async fn pinned_files(
+        &self,
+        pin: &SnapshotProvenance,
+        paths: &[String],
+        text: bool,
+        blobs: &Mutex<BlobCache>,
+    ) -> SnapshotResult<Option<BTreeMap<String, TreeNode>>> {
+        let repo = &pin.repo;
+        let sha = &pin.commit_sha;
+        if let Some(body) = self
+            .client
+            .file_batch(repo, sha, paths, text, self.limits.memory_budget_bytes)
+            .await
+            && let Some(commit) = checked_commit(&body, sha, repo)?
+            && commit["tree"]["oid"] == pin.tree_sha
+            && let Some(decoded) = self.decode_files(repo, sha, paths, commit)?
+        {
+            let poisoned = || SnapshotError::Other("blob cache lock poisoned".into());
+            let mut cache = blobs.lock().map_err(|_| poisoned())?;
+            for (oid, bytes) in &decoded.blobs.lock().map_err(|_| poisoned())?.entries {
+                cache.insert(oid.clone(), bytes.clone())?;
+            }
+            return Ok(Some(decoded.nodes));
+        }
+        Ok(None)
+    }
+
+    async fn select_at(
+        &self,
+        provenance: SnapshotProvenance,
+        paths: &[String],
+    ) -> SnapshotResult<MemorySnapshot<C>> {
         let pin = self.resolved_pin(provenance.clone());
         match pin.select(paths.to_vec()).await {
             // Preserve global typo suggestions where a full tree is available.
@@ -210,7 +333,7 @@ fn complete_blob(blob: &Value, limit: u64) -> Option<(&str, &str)> {
 }
 
 impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
-    fn decode_files(
+    pub(super) fn decode_files(
         &self,
         repo: &str,
         reference: &str,
@@ -248,7 +371,11 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
                     nodes.insert(
                         format!("{path}/{name}"),
                         TreeNode {
-                            kind: EntryKind::File,
+                            kind: if is_link(&entry["mode"]) {
+                                EntryKind::Symlink
+                            } else {
+                                EntryKind::File
+                            },
                             sha: oid.into(),
                             size: entry["size"].as_u64(),
                         },
@@ -268,7 +395,11 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             nodes.insert(
                 path.clone(),
                 TreeNode {
-                    kind: EntryKind::File,
+                    kind: if is_link(&commit[format!("f{i}")]["mode"]) {
+                        EntryKind::Symlink
+                    } else {
+                        EntryKind::File
+                    },
                     sha: oid.to_owned(),
                     size: Some(size),
                 },
@@ -282,6 +413,8 @@ impl<C: GitHubHttpClient + 'static> MemoryBackend<C> {
             limits: self.limits.clone(),
             provenance: provenance(commit, repo, reference),
             nodes,
+            followed: BTreeMap::new(),
+            scope: None,
             blobs: Arc::new(Mutex::new(blobs)),
         }))
     }
@@ -429,6 +562,72 @@ mod tests {
             vec![("HEAD".into(), paths.to_vec())]
         );
         assert!(backend.client.rest.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_links_share_one_pinned_destination_batch() {
+        let mut links = response();
+        for field in ["f0", "f1"] {
+            links["data"]["repository"]["object"][field] = json!({"mode":40960,
+                "object":{"oid":A,"text":"../build/sub/b","byteSize":14,"isTruncated":false}});
+        }
+        let mut target = response();
+        target["data"]["repository"]["object"]["f0"] = json!({"mode":33188,
+            "object":{"oid":B,"text":"b\n","byteSize":2,"isTruncated":false}});
+        let backend = backend(vec![links, target]);
+        let paths = ["src/a".into(), "src/b".into()];
+        let snap = backend
+            .open_paths("owner/repo", Some("main"), &paths)
+            .await
+            .unwrap();
+        for alias in &paths {
+            let file = snap.read(alias).await.unwrap();
+            assert_eq!(
+                (
+                    file.path.as_str(),
+                    file.blob_sha.as_str(),
+                    file.text.as_str()
+                ),
+                ("build/sub/b", B, "b\n")
+            );
+            for ignored in ["src", "build", "build/sub/b"] {
+                assert!(
+                    snap.resolve_path_filtered(alias, |p| p != ignored)
+                        .await
+                        .is_err()
+                );
+            }
+        }
+        assert_eq!(
+            *backend.client.calls.lock().unwrap(),
+            vec![
+                ("main".into(), paths.to_vec()),
+                (COMMIT.into(), vec!["build/sub/b".into()])
+            ]
+        );
+        assert!(backend.client.rest.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mismatched_candidate_or_link_batches_cannot_populate_the_blob_cache() {
+        let seed = response();
+        let pin = provenance(&seed["data"]["repository"]["object"], "owner/repo", "main");
+        let mut moved = response();
+        moved["data"]["repository"]["object"]["oid"] = json!(TREE);
+        let mut wrong_root = response();
+        wrong_root["data"]["repository"]["object"]["tree"]["oid"] = json!(COMMIT);
+        let backend = backend(vec![moved, wrong_root]);
+        let blobs = Mutex::new(BlobCache::new(1024));
+        for _ in 0..2 {
+            assert!(
+                backend
+                    .pinned_files(&pin, &["src/a".into()], true, &blobs)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(blobs.lock().unwrap().entries.is_empty());
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 //! hits. Within each group the order is path, line, then input query order.
 //! The cursor counts delivered items in that order, even after byte clipping.
 use super::*;
+use crate::excerpt;
 use wit_contracts::mcp::repeat_in_window;
 
 pub(super) struct SearchWindow<'a> {
@@ -17,7 +18,7 @@ pub(super) struct SearchWindow<'a> {
 }
 
 impl SearchPathFilters {
-    fn accepts(&self, path: &str) -> bool {
+    pub(super) fn accepts(&self, path: &str) -> bool {
         path_has_prefix(path, &self.prefix)
             && self.go_target.is_none_or(|target| target.candidate(path))
             && self.includes.as_ref().is_none_or(|set| set.is_match(path))
@@ -152,6 +153,7 @@ impl SearchWindow<'_> {
     ) -> Result<bool, String> {
         let lines = text.lines().collect::<Vec<_>>();
         let mut functions = None;
+        let mut excerpts = HashMap::new();
         let stop = self.offset.saturating_add(self.limit);
         for (i, line) in lines.iter().enumerate() {
             if i % 1024 == 0 {
@@ -214,9 +216,25 @@ impl SearchWindow<'_> {
                         end_line: end,
                         function,
                         lines: (start..end)
-                            .map(|n| SourceLine {
-                                line_number: n + 1,
-                                text: lines[n].to_owned(),
+                            .map(|n| {
+                                if lines[n].len() <= excerpt::WIDTH {
+                                    return SourceLine::new(n + 1, lines[n].to_owned());
+                                }
+                                // A context line can later become the hit in an
+                                // overlapping window. Render both identically
+                                // before the ranker or text view deduplicates.
+                                let key = self.page_bytes.map(|_| q);
+                                excerpts
+                                    .entry((n, key))
+                                    .or_insert_with(|| {
+                                        let queries = if key.is_some() {
+                                            &self.queries[q..=q]
+                                        } else {
+                                            self.queries
+                                        };
+                                        SourceLine::search(n + 1, lines[n], queries)
+                                    })
+                                    .clone()
                             })
                             .collect(),
                     };
@@ -246,10 +264,89 @@ impl SearchWindow<'_> {
     }
 }
 
+/// Only long lines need a tighter budget fallback. Keep it and the
+/// original literal hit set across overlapping windows, never whole blobs.
+#[derive(Debug)]
+pub(super) struct Excerpt {
+    compact: String,
+    exact: Vec<usize>,
+}
+
+impl SourceLine {
+    pub fn new(line_number: usize, text: String) -> Self {
+        Self {
+            line_number,
+            text,
+            excerpt: None,
+        }
+    }
+
+    fn search(line_number: usize, line: &str, queries: &[(String, Regex)]) -> Self {
+        let mut anchors = Vec::new();
+        let mut exact = Vec::new();
+        for (i, (query, regex)) in queries.iter().enumerate() {
+            if let Some(found) = regex.find(line) {
+                anchors.push((found.start(), found.end()));
+            }
+            if line.contains(query) {
+                exact.push(i);
+            }
+        }
+        Self::with_matches(line_number, line, &anchors, exact)
+    }
+
+    pub(super) fn with_matches(
+        line_number: usize,
+        line: &str,
+        anchors: &[(usize, usize)],
+        exact: Vec<usize>,
+    ) -> Self {
+        if line.len() <= excerpt::WIDTH {
+            return Self::new(line_number, line.to_owned());
+        }
+        // Tight pages can spend less on padding, but should still show
+        // any hit that fit in the ordinary excerpt whole.
+        let compact_width = anchors
+            .iter()
+            .map(|(start, end)| end - start)
+            .filter(|&len| len <= excerpt::WIDTH)
+            .fold(48, usize::max);
+        let compact = excerpt::render(line.as_bytes(), anchors, compact_width);
+        Self {
+            line_number,
+            text: excerpt::render(line.as_bytes(), anchors, excerpt::WIDTH),
+            excerpt: Some(Arc::new(Excerpt { compact, exact })),
+        }
+    }
+
+    // Ranking must not score inserted markers or lose literal hits outside
+    // the displayed bounds of a regex match.
+    pub(super) fn exact(&self, index: usize, query: &str) -> bool {
+        match &self.excerpt {
+            Some(excerpt) => excerpt.exact.contains(&index),
+            None => self.text.contains(query),
+        }
+    }
+
+    pub(super) fn narrow(lines: &mut [Self]) -> bool {
+        let mut changed = false;
+        for line in lines {
+            if let Some(excerpt) = line.excerpt.take() {
+                line.text.clone_from(&excerpt.compact);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 impl SearchItem {
     /// A large enclosing definition need not prevent the actual hit from
     /// fitting. Re-measure the full envelope after each cut.
     pub(super) fn narrow(&mut self) -> bool {
+        if SourceLine::narrow(&mut self.lines) {
+            return true;
+        }
         let Some(function) = &mut self.function else {
             return false;
         };
@@ -761,5 +858,204 @@ mod tests {
         let page = ops.ast(&context, args).await.unwrap();
         assert_eq!(page.items[0].unresolved.as_deref(), Some("excluded module"));
         assert!(!page.has_more);
+    }
+
+    #[tokio::test]
+    async fn long_line_excerpts_carry_source_answers_through_every_search_view() {
+        let pad = "🪴λ".repeat(19_000);
+        let line = format!("{pad}--bs-backdrop-zindex:1050;{pad}");
+        let source = format!("/*! header */\n{line}\n{pad}\n");
+        let (ops, id) = fixture(&[("bootstrap.min.css", &source)]);
+        let ctx = OperationContext::default();
+        for max_bytes in [None, Some(1024)] {
+            let search = ops
+                .search_code(
+                    &ctx,
+                    SearchCodeArgs {
+                        snapshot_id: id.clone(),
+                        queries: vec!["backdrop-zindex".into()],
+                        max_bytes,
+                        include_rendered_text: max_bytes.is_none(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(search.items[0].match_line, 2);
+            let context = ops
+                .context(
+                    &ctx,
+                    ContextArgs {
+                        snapshot_id: id.clone(),
+                        queries: vec!["backdrop-zindex".into()],
+                        max_bytes,
+                        include_rendered_text: max_bytes.is_none(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            for value in [json!(search), json!(context)] {
+                let item = &value["items"][0];
+                assert_eq!(item["snapshot_id"], id);
+                assert_eq!(item["repo"], "o/r");
+                assert_eq!(item["commit_sha"], "abc");
+                assert_eq!(item["blob_sha"], "blob-0");
+                assert_eq!(item["path"], "bootstrap.min.css");
+                assert_eq!(item["start_line"], 1);
+                assert_eq!(item["end_line"], 3);
+                assert_eq!(item["lines"][0]["text"], "/*! header */");
+                assert_eq!(item["lines"][1]["line_number"], 2);
+                let text = item["lines"][1]["text"].as_str().unwrap();
+                assert!(text.starts_with("[…]") && text.ends_with("[…]"));
+                assert!(text.contains("--bs-backdrop-zindex:1050;") && !text.contains('�'));
+                assert!(item["lines"][2]["text"].as_str().unwrap().ends_with("[…]"));
+                assert_eq!(value["coverage"]["complete"], true);
+                let bytes = serde_json::to_vec(&value).unwrap().len();
+                assert_eq!(value["budget"]["serialized_bytes"], bytes);
+                assert!(bytes <= max_bytes.unwrap_or(2048));
+                assert!(crate::mcp_text::agent_text(&value).contains(text));
+                if max_bytes.is_none() {
+                    assert!(value["rendered_text"].as_str().unwrap().contains(text));
+                }
+            }
+        }
+        let read = ops
+            .read(
+                &ctx,
+                ReadArgs {
+                    snapshot_id: id,
+                    path: "bootstrap.min.css".into(),
+                    start_line: Some(2),
+                    end_line: Some(2),
+                    format: ReadFormat::Lines,
+                    max_bytes: Some(MAX_BUDGET_BYTES),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(json!(read)["lines"][0]["text"], line);
+    }
+
+    #[tokio::test]
+    async fn long_line_excerpts_survive_merged_windows_and_tight_cursors() {
+        let pad = "_".repeat(70_000);
+        let source = format!("first\n{pad}first=1;near=2;{pad}last=3;{pad}\n");
+        let (ops, id) = fixture(&[("bundle.js", &source)]);
+        let ctx = OperationContext::default();
+        let queries = vec!["first".into(), "near".into(), "last".into()];
+        let context = ops
+            .context(
+                &ctx,
+                ContextArgs {
+                    snapshot_id: id.clone(),
+                    queries: queries.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let line = &context.items[0].lines[1].text;
+        assert_eq!(context.items.len(), 1);
+        assert_eq!(line.matches("[…]").count(), 3);
+        assert_eq!(line.matches("first=1;near=2;").count(), 1);
+        assert!(line.contains("last=3;"));
+        assert!(crate::mcp_text::agent_text(&json!(context)).contains(line));
+
+        let mut args = SearchCodeArgs {
+            snapshot_id: id.clone(),
+            queries,
+            max_bytes: Some(1200),
+            ..Default::default()
+        };
+        for (index, expected) in ["first", "near=2;", "last=3;", "first=1;"]
+            .iter()
+            .enumerate()
+        {
+            let page = ops.search_code(&ctx, args.clone()).await.unwrap();
+            assert_eq!(page.items.len(), 1);
+            let line = &page.items[0].lines[1].text;
+            assert!(line.contains(expected));
+            assert!(page.budget.serialized_bytes <= 1200);
+            args.cursor = page.next_cursor;
+            assert_eq!(args.cursor.is_some(), index != 3);
+        }
+        let full = ops
+            .search_code(
+                &ctx,
+                SearchCodeArgs {
+                    snapshot_id: id,
+                    queries: vec!["first".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let text = crate::mcp_text::agent_text(&json!(full));
+        assert_eq!(text.matches("first=1;").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn long_line_excerpts_keep_the_matching_function_and_oversize_regex_ends() {
+        let pad = "x".repeat(70_000);
+        let file = format!("function demo() {{\nreturn '{pad}START{pad}FINISH{pad}';\n}}");
+        let (ops, id) = fixture(&[("bundle.js", &file)]);
+        let page = ops
+            .search_code(
+                &OperationContext::default(),
+                SearchCodeArgs {
+                    snapshot_id: id,
+                    queries: vec!["START.*FINISH".into()],
+                    function_context: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let item = &page.items[0];
+        assert_eq!(item.function.as_ref().unwrap().name, "demo");
+        assert_eq!((item.start_line, item.match_line, item.end_line), (1, 2, 3));
+        assert!(item.lines[1].text.starts_with("[…]START"));
+        assert!(item.lines[1].text.ends_with("FINISH[…]"));
+        assert!(item.lines[1].text.len() < 300);
+    }
+
+    #[tokio::test]
+    async fn long_line_excerpts_anchor_pairing_at_the_ast_reference() {
+        let pad = "x".repeat(70_000);
+        let source = format!("/* TRAP {pad} */ const TRAP = 42;");
+        let mut pair = Pair::new("TRAP").unwrap();
+        pair.observe("app.js", "blob", &source);
+        let snippets = pair.finish();
+        let display = snippets[0].display_lines(false).next().unwrap();
+        assert!(display.starts_with("[…]") && display.ends_with("const TRAP = 42;"));
+        assert_eq!(snippets[0].display_lines(true).next().unwrap(), source);
+        let (ops, id) = fixture(&[("app.js", &source)]);
+        let context = ops
+            .context(
+                &OperationContext::default(),
+                ContextArgs {
+                    snapshot_id: id,
+                    pair_tests: true,
+                    queries: vec!["TRAP".into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(context.items[0].lines[0].text, display);
+    }
+
+    #[test]
+    fn long_line_excerpts_tightening_keeps_fitting_hits_and_original_ranking() {
+        let hit = "λ".repeat(80);
+        let line = format!("{}{}{}λ+", "_".repeat(500), hit, "_".repeat(500));
+        let queries = compile_queries(&["λ+".into(), "[…]".into()]).unwrap();
+        let mut row = SourceLine::search(1, &line, &queries);
+        assert!(row.exact(0, "λ+"));
+        assert!(!row.exact(1, "[…]"));
+        assert!(SourceLine::narrow(std::slice::from_mut(&mut row)));
+        assert_eq!(row.text, format!("[…]{hit}[…]"));
     }
 }

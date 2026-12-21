@@ -276,6 +276,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn locate_symbols_in_a_session_at_the_original_pin_without_an_index() {
+        let server = MockServer::start().await;
+        let root = "a".repeat(40);
+        let file = "b".repeat(40);
+        let text = "fn find_me() {}\n";
+        for (endpoint, body) in [
+            (
+                format!("/repos/{REPO}"),
+                json!({"private":false,"default_branch":"main","size":1_000_000}),
+            ),
+            (
+                format!("/repos/{REPO}/commits/main"),
+                json!({"sha":PIN,"commit":{"tree":{"sha":root}}}),
+            ),
+            (
+                "/search/code".into(),
+                json!({"items":[
+                    {"repository":{"full_name":REPO},"path":"ignore.rs"},
+                    {"repository":{"full_name":REPO},"path":"bad.c"},
+                    {"repository":{"full_name":REPO},"path":"demo.rs"}
+                ]}),
+            ),
+            (
+                format!("/repos/{REPO}/git/trees/{root}"),
+                json!({"sha":root,"truncated":false,"tree":[
+                    {"path":"ignore.rs","type":"blob","sha":"d".repeat(40)},
+                    {"path":"bad.c","type":"blob","sha":"e".repeat(40)},
+                    {"path":"demo.rs","type":"blob","sha":file}
+                ]}),
+            ),
+            (
+                format!("/repos/{REPO}/git/blobs/{file}"),
+                json!({"encoding":"utf-8","content":text,"size":text.len()}),
+            ),
+        ] {
+            Mock::given(path(endpoint))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let client =
+            ReqwestGitHubClient::new(server.uri(), Some("fixture-credential".into())).unwrap();
+        let pin = MemoryBackend::new(client, Default::default())
+            .pin(REPO, None)
+            .await
+            .unwrap();
+        run_commands(
+            "ast symbols --name '^find_me$' --glob '*.rs' --max-files 1 --json\nast symbols --name find_me --lang rust --source\ncat demo.rs".as_bytes(),
+            REPO, PIN, &["ignore.rs".into()], Memory::Pinned(Arc::new(pin))
+        ).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.url.as_str().contains("recursive"))
+        );
+    }
+
+    #[tokio::test]
     async fn scoped_commands_read_one_tree_and_download_the_blob_once() {
         let server = MockServer::start().await;
         let file = "def answer():\n    return 42\n";
@@ -290,6 +351,8 @@ mod tests {
                 json!({"tree":[
                     {"type":"tree","path":"src","sha":"src"},
                     {"type":"blob","path":"src/demo.py","sha":"source","size":file.len()},
+                    {"type":"blob","mode":"120000","path":"src/link.py","sha":"link"},
+                    {"type":"blob","mode":"120000","path":"src/out.py","sha":"out"},
                     {"type":"blob","path":"outside.py","sha":"other","size":10}
                 ]}),
             ),
@@ -340,14 +403,26 @@ mod tests {
         assert!(snapshot.restrict_to_directory("absent").is_err());
         snapshot.restrict_to_directory("src").unwrap();
         assert!(snapshot.entry("outside.py").is_none());
+        snapshot.preload_blob("link", b"demo.py".to_vec()).unwrap();
+        snapshot
+            .preload_blob("out", b"../outside.py".to_vec())
+            .unwrap();
         let snap = Arc::new(MemoryPin::from_snapshot(snapshot));
         let run = |input: &str| {
             let input = std::io::Cursor::new(input.as_bytes().to_owned());
             run_commands(input, REPO, PIN, &[], Memory::Pinned(snap.clone()))
         };
         run(&lines.join("\n")).await.unwrap();
+        run(concat!(
+            "rg 'return 42' src/link.py\n",
+            "cat --ranges src/link.py:2 src/demo.py:1\n",
+            "head src/link.py\ntail src/link.py\n",
+            "sed -n '2p' src/link.py\nast symbols src/link.py\n",
+        ))
+        .await
+        .unwrap();
         assert_eq!(transfers().await, (20, 5 * file.len()));
-        run("\n# session\nhead src/demo.py\ntail src/demo.py\nls src\ntree src\nsed -n '2p' src/demo.py\n").await.unwrap();
+        run("\n# session\nhead src/demo.py\ntail src/demo.py\nls src\ntree src\nsed -n '2p' src/demo.py\nast symbols --name '^answer$'\n").await.unwrap();
         assert_eq!(
             snap.index(&[])
                 .await
@@ -360,6 +435,10 @@ mod tests {
         );
         for input in [
             "cat outside.py",
+            "cat src/out.py",
+            "rg 42 src/out.py",
+            "cat --ignore src/demo.py src/link.py",
+            "rg --ignore src/demo.py 42 src/link.py",
             "cat --traceback",
             "cat --ignore src src/demo.py",
             "sed '1p' src/demo.py --backend disk",
@@ -380,5 +459,15 @@ mod tests {
         }
         assert!(run(&" ".repeat(65537)).await.is_err());
         server.verify().await;
+    }
+
+    #[test]
+    fn long_line_excerpts_and_full_lines_are_available_in_session() {
+        for (cmd, expected) in [("rg term src", false), ("rg --full-lines term src", true)] {
+            let (cli, _) = parse(shell_words::split(cmd).unwrap(), REPO, PIN, &[]).unwrap();
+            assert!(
+                matches!(cli.command, Commands::Rg { full_lines, .. } if full_lines == expected)
+            );
+        }
     }
 }

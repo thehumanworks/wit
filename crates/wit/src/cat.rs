@@ -160,6 +160,7 @@ struct Excerpt {
 
 pub(super) struct Batch {
     repo: String,
+    ignore: IgnoreMatcher,
     // Group reads by file, but retain operand order for rendering.
     files: BTreeMap<String, Vec<usize>>,
     excerpts: Vec<Excerpt>,
@@ -220,9 +221,19 @@ impl Batch {
         }
         Ok(Self {
             repo,
+            ignore,
             files,
             excerpts,
         })
+    }
+
+    fn cite(&mut self, path: &str, resolved: &str) {
+        if path != resolved {
+            eprintln!("symlink: {path} -> {resolved}");
+            for &index in &self.files[path] {
+                self.excerpts[index].path = resolved.to_owned();
+            }
+        }
     }
 
     /// Retain only selected lines. Validate the whole batch before writing
@@ -293,12 +304,30 @@ impl Batch {
         group: &[String],
         remaining: &mut usize,
     ) -> anyhow::Result<()> {
-        let mut reads = stream::iter(group)
-            .map(|path| async move { (path, read_memory_text(snapshot, path, &[]).await) })
+        let mut paths = BTreeMap::<String, Vec<_>>::new();
+        for path in group {
+            let resolved = snapshot
+                .resolve_path_filtered(path, |p| !self.ignore.is_ignored(p))
+                .await?;
+            self.cite(path, &resolved);
+            paths.entry(resolved).or_default().push(path);
+        }
+        let entries = paths
+            .keys()
+            .filter_map(|p| snapshot.entry(p))
+            .collect::<Vec<_>>();
+        snapshot.prefetch_files(&entries).await?;
+        let mut reads = stream::iter(paths)
+            .map(|(path, aliases)| async move {
+                let content = read_memory_text(snapshot, &path, &[]).await;
+                (path, aliases, content)
+            })
             .buffered(4);
-        while let Some((path, result)) = reads.next().await {
+        while let Some((path, aliases, result)) = reads.next().await {
             let content = result.with_context(|| format!("could not read {path}"))?;
-            self.select(path, &content, remaining)?;
+            for alias in aliases {
+                self.select(alias, &content, remaining)?;
+            }
         }
         Ok(())
     }
@@ -318,18 +347,14 @@ impl Batch {
             CliSnapshotBackend::Disk => {
                 let repo = open_disk_repo(&self.repo, reference, mode).await?;
                 for path in &paths {
-                    let content = read_file(&repo, path)?;
-                    self.select(path, &content, &mut remaining)?;
+                    let file = wit::gitops::links::read_file_at(&repo, path, &self.ignore)?;
+                    self.cite(path, &file.path);
+                    self.select(path, &file.text, &mut remaining)?;
                 }
             }
             CliSnapshotBackend::Memory if !matches!(memory, super::Memory::Once) => {
                 let snapshot = memory.open(&self.repo, reference, &paths, false).await?;
                 for group in paths.chunks(MAX_SCOPED_PATHS) {
-                    let entries = group
-                        .iter()
-                        .filter_map(|p| snapshot.entry(p))
-                        .collect::<Vec<_>>();
-                    snapshot.prefetch_files(&entries).await?;
                     self.read_group(&snapshot, group, &mut remaining).await?;
                 }
             }
@@ -389,6 +414,65 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn symlink_ranges_cite_one_destination_and_honor_intermediate_exclusions() {
+        use std::sync::Arc;
+        use wit_snapshot::{ReqwestGitHubClient, snapshot_from_tree_json};
+
+        let snap = snapshot_from_tree_json(
+            Arc::new(ReqwestGitHubClient::new("http://127.0.0.1:9", None).unwrap()),
+            "o/r",
+            "main",
+            "commit",
+            "root",
+            r#"{"tree":[
+                {"path":"Makefile","type":"blob","mode":"120000","sha":"a"},
+                {"path":"via","type":"blob","mode":"120000","sha":"b"},
+                {"path":"build/root/Makefile","type":"blob","mode":"100644","sha":"c"}
+            ]}"#,
+            Default::default(),
+        )
+        .unwrap();
+        for (oid, text) in [
+            ("a", "via"),
+            ("b", "build/root/Makefile"),
+            ("c", "test:\n\thack/make-rules/test.sh\n"),
+        ] {
+            snap.preload_blob(oid, text.as_bytes().to_vec()).unwrap();
+        }
+        let parse = |ignore: &[String]| {
+            Batch::parse(
+                None,
+                ["o/r", "Makefile:2", "build/root/Makefile:1", "Makefile:1"]
+                    .map(String::from)
+                    .to_vec(),
+                ignore,
+            )
+            .unwrap()
+        };
+        let mut batch = parse(&[]);
+        let paths = batch.files.keys().cloned().collect::<Vec<_>>();
+        let mut remaining = 3;
+        batch
+            .read_group(&snap, &paths, &mut remaining)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(
+            batch
+                .excerpts
+                .iter()
+                .all(|e| e.path == "build/root/Makefile")
+        );
+        assert_eq!(batch.excerpts[0].text, "\thack/make-rules/test.sh\n");
+        let mut batch = parse(&["via".into()]);
+        let error = batch
+            .read_group(&snap, &paths, &mut remaining)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("excluded"));
     }
 
     #[tokio::test]

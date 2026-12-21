@@ -330,6 +330,17 @@ pub struct SymbolFilter {
 }
 
 impl SymbolFilter {
+    /// Use a literal needle as a location hint. The original regex still
+    /// decides which definitions are returned, including substring matches.
+    pub fn hint_name(&self) -> Option<&str> {
+        let pattern = self.name.as_ref()?.as_str();
+        let name = pattern
+            .strip_prefix('^')
+            .and_then(|s| s.strip_suffix('$'))
+            .unwrap_or(pattern);
+        wit_contracts::ast::hint_identifier(name.as_bytes()).then_some(name)
+    }
+
     fn keep(&self, symbol: &AstSymbol) -> bool {
         wit_contracts::ast::keep(
             self.kinds.is_empty(),

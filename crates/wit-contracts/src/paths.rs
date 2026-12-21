@@ -10,6 +10,65 @@ pub open spec fn in_scope(path: Seq<u8>, base: Seq<u8>) -> bool {
     &&& base.len() == 0 || path.len() == base.len() || path[base.len() as int] == 47
 }
 
+pub const MAX_LINK_BYTES: usize = 4096;
+
+pub open spec fn link_byte(c: u8) -> bool {
+    c != 0 && c != 10 && c != 13 && c != 92
+}
+
+/// A bounded, relative Git target on one line. Check the hop budget
+/// before expanding the target. Parent components are checked separately.
+pub fn follow_link(target: &[u8], hops: usize) -> (ok: bool)
+    ensures
+        ok <==> hops < 40 && 0 < target.len() <= MAX_LINK_BYTES
+            && target@[0] != 47 && (target.len() < 2 || target@[1] != 58)
+            && forall|i: int| #![auto] 0 <= i < target.len() ==> link_byte(target@[i]),
+{
+    if hops >= 40 || target.is_empty() || target.len() > MAX_LINK_BYTES
+        || target[0] == b'/' || (target.len() >= 2 && target[1] == b':') {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < target.len()
+        invariant
+            i <= target.len(),
+            forall|j: int| #![auto] 0 <= j < i ==> link_byte(target@[j]),
+        decreases target.len() - i,
+    {
+        if matches!(target[i], b'\0' | b'\n' | b'\r' | b'\\') {
+            assert(!link_byte(target@[i as int]));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Remove one component. The empty path is the repository root and has
+/// no parent. Every successful step strictly shortens the current path.
+pub fn parent(path: &[u8]) -> (end: Option<usize>)
+    ensures
+        end.is_none() <==> path.len() == 0,
+        match end {
+            Some(n) => n < path.len()
+                && (n == 0 || path@[n as int] == 47)
+                && forall|i: int| n < i < path.len() ==> path@[i] != 47,
+            None => true,
+        },
+{
+    if path.is_empty() { return None; }
+    let mut n = path.len() - 1;
+    while n > 0 && path[n] != 47
+        invariant
+            n < path.len(),
+            forall|i: int| n < i < path.len() ==> path@[i] != 47,
+        decreases n,
+    {
+        n -= 1;
+    }
+    Some(n)
+}
+
 /// A directory scope matches the exact path and complete descendants.
 /// The returned byte index is at EOF or immediately after the '/' boundary.
 pub fn relative(path: &[u8], base: &[u8]) -> (r: Option<usize>)

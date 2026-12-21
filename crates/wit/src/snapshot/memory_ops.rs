@@ -53,7 +53,13 @@ pub async fn grep_memory_with_report<C: GitHubHttpClient + 'static>(
     report: &mut ScanReport,
 ) -> anyhow::Result<GrepResult> {
     let ignore_matcher = IgnoreMatcher::new(&opts.ignore)?;
-
+    let mut resolved = opts.clone();
+    for path in &mut resolved.paths {
+        *path = snap
+            .resolve_path_filtered(path, |p| !ignore_matcher.is_ignored(p))
+            .await?;
+    }
+    let opts = &resolved;
     let selects = opts.selector()?;
     let matcher = opts.matcher(pattern)?;
     let mut file_matches: Vec<String> = Vec::new();
@@ -118,7 +124,13 @@ pub async fn read_memory_text<C: GitHubHttpClient + 'static>(
     if ignore_matcher.is_ignored(&normalized) {
         anyhow::bail!("File '{path}' is excluded by --ignore");
     }
-    match snap.read(&normalized).await {
+    let read = async {
+        let path = snap
+            .resolve_path_filtered(&normalized, |p| !ignore_matcher.is_ignored(p))
+            .await?;
+        snap.read(&path).await
+    };
+    match read.await {
         Ok(file) => Ok(file.text),
         Err(wit_snapshot::SnapshotError::MissingPath(_)) => {
             Err(missing_path(snap, &normalized, false))
@@ -159,6 +171,19 @@ pub async fn walk_memory_text_blobs_filtered<C: GitHubHttpClient + 'static>(
     .await
 }
 
+/// Apply the same path restrictions when selecting candidates and when
+/// scanning them. Rejected paths do not consume the file budget.
+pub fn memory_path_filter(opts: &BlobWalkOptions) -> anyhow::Result<impl Fn(&str) -> bool + '_> {
+    let ignore = IgnoreMatcher::new(&opts.ignore)?;
+    let matches = path_glob(opts.glob.as_deref())?;
+    Ok(move |path: &str| {
+        path_under_prefix(path, opts.path_prefix.as_deref().unwrap_or(""))
+            && !ignore.is_ignored(path)
+            && matches(path)
+            && opts.go_target.is_none_or(|target| target.candidate(path))
+    })
+}
+
 pub async fn walk_memory_with_report<C: GitHubHttpClient + 'static>(
     snap: &MemorySnapshot<C>,
     opts: &BlobWalkOptions,
@@ -168,16 +193,18 @@ pub async fn walk_memory_with_report<C: GitHubHttpClient + 'static>(
     mut visit: impl FnMut(&str, &str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     let ignore = IgnoreMatcher::new(&opts.ignore)?;
-    let matches = path_glob(opts.glob.as_deref())?;
+    let prefix = snap
+        .resolve_path_filtered(opts.path_prefix.as_deref().unwrap_or(""), |p| {
+            !ignore.is_ignored(p)
+        })
+        .await?;
+    let scoped = BlobWalkOptions {
+        path_prefix: Some(prefix),
+        ..opts.clone()
+    };
+    let allowed = memory_path_filter(&scoped)?;
     let entries = snap.walk_entries().into_iter().filter(|entry| {
-        entry.kind == EntryKind::File
-            && path_under_prefix(&entry.path, opts.path_prefix.as_deref().unwrap_or(""))
-            && !ignore.is_ignored(&entry.path)
-            && matches(&entry.path)
-            && accepts(&entry.path)
-            && opts
-                .go_target
-                .is_none_or(|target| target.candidate(&entry.path))
+        entry.kind == EntryKind::File && allowed(&entry.path) && accepts(&entry.path)
     });
     let mut max = snap.limits().max_blob_bytes;
     if opts.max_bytes > 0 {
@@ -409,6 +436,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn symlink_search_finds_the_command_once_at_the_destination_without_a_retry() {
+        let snap = snapshot_from_tree_json(
+            Arc::new(ReqwestGitHubClient::new("http://127.0.0.1:9", None).unwrap()),
+            "o/r",
+            "main",
+            "commit",
+            "root",
+            r#"{"tree":[
+                {"path":"Makefile","type":"blob","mode":"120000","sha":"link"},
+                {"path":"build/root/Makefile","type":"blob","mode":"100644","sha":"target"}
+            ]}"#,
+            Default::default(),
+        )
+        .unwrap();
+        let destination = "build/root/Makefile";
+        snap.preload_blob("link", destination.as_bytes().to_vec())
+            .unwrap();
+        snap.preload_blob(
+            "target",
+            format!("{}\thack/make-rules/test.sh\n", "\n".repeat(191)).into_bytes(),
+        )
+        .unwrap();
+        for paths in [
+            vec![],
+            vec!["Makefile".into()],
+            vec!["Makefile".into(), destination.into()],
+        ] {
+            let opts = GrepOptions::new().paths(paths);
+            let GrepResult::Matches(hits) =
+                grep_memory_snapshot(&snap, "hack/make-rules/test", &opts)
+                    .await
+                    .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                (hits[0].path.as_str(), hits[0].line_number),
+                (destination, 192)
+            );
+        }
+        for excluded in ["Makefile", "build/root"] {
+            let ignore = vec![excluded.into()];
+            let opts = GrepOptions::new()
+                .paths(vec!["Makefile".into()])
+                .ignore(ignore.clone());
+            assert!(grep_memory_snapshot(&snap, "test", &opts).await.is_err());
+            assert!(read_memory_text(&snap, "Makefile", &ignore).await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn read_memory_text_honors_ignore() {
         let snap = fixture_snapshot();
         let err = read_memory_text(&snap, "ignored/tmp.log", &["ignored/**".to_string()])
@@ -569,5 +648,40 @@ mod tests {
         assert_eq!(*client.calls.lock().unwrap(), ["c"]);
         let err = ensure_memory_paths_exist(&snap, &["lib.rs".into()]).unwrap_err();
         assert!(err.to_string().contains("Did you mean: src/lib.rs?"));
+    }
+
+    #[tokio::test]
+    async fn long_line_excerpts_in_memory_keep_flags_line_numbers_and_context() {
+        let (_, snap) = read_fixture(&["bundle.js"]);
+        let pad = "x".repeat(80_000);
+        let line = format!("{pad} minimumResultsForSearch:17; {pad}");
+        let content = format!("{pad}\r\n{line}\r\nshort\r\n");
+        snap.preload_blob("bundle", content.into_bytes()).unwrap();
+        let mut opts = GrepOptions::new()
+            .ignore_case(true)
+            .word_regexp(true)
+            .context(1);
+        for full_lines in [false, true] {
+            opts.full_lines = full_lines;
+            let GrepResult::Matches(rows) =
+                grep_memory_snapshot(&snap, "minimumresultsforsearch", &opts)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected source lines")
+            };
+            assert_eq!(rows.len(), 3);
+            assert!(rows[0].is_context && !rows[1].is_context && rows[2].is_context);
+            assert_eq!(rows[1].line_number, 2);
+            assert_eq!(rows[2].content, "short");
+            if full_lines {
+                assert_eq!(rows[0].content, pad);
+                assert_eq!(rows[1].content, line);
+            } else {
+                assert!(rows[0].content.ends_with("[…]"));
+                assert!(rows[1].content.contains("minimumResultsForSearch:17;"));
+                assert!(rows[1].content.len() < 300);
+            }
+        }
     }
 }

@@ -456,3 +456,37 @@ fn a_registry_response_must_agree_on_every_release_field() {
         }
     }
 }
+
+#[test]
+fn rg_excerpts_centre_or_split_the_actual_match() {
+    for total in 0usize..12 {
+        for start in 0..=total + 1 {
+            for end in 0..=total + 1 {
+                for width in (0..=total + 1).chain(COUNTS) {
+                    let got = rg::excerpt(total, start, end, width);
+                    if start > end || end > total {
+                        assert!(got.is_none());
+                    } else if end - start > width {
+                        assert_eq!(
+                            got,
+                            Some((start, start + width / 2, end - width.div_ceil(2), end))
+                        );
+                    } else {
+                        let size = width.min(total);
+                        // Choose the window whose centre is nearest the hit's
+                        // centre, preferring the later one for odd padding.
+                        let lo = (0..=total - size)
+                            .rev()
+                            .min_by_key(|i| (2 * i + size).abs_diff(start + end))
+                            .unwrap();
+                        let hi = lo + size;
+                        assert_eq!(got, Some((lo, hi, hi, hi)));
+                    }
+                }
+            }
+        }
+    }
+    let n = usize::MAX;
+    assert_eq!(rg::excerpt(n, n, n, 8), Some((n - 8, n, n, n)));
+    assert_eq!(rg::excerpt(n, 0, n, 8), Some((0, 4, n - 4, n)));
+}
