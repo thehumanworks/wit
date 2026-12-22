@@ -29,6 +29,8 @@ If you only know the name, try `wit ast symbols --backend memory --name '^tcp_se
 
 When you know the files, start with `wit ast symbols --source --name '^(foo|bar)$' owner/repo src/a.py src/b.py`. A directory also works. Cite the `path:start-end` headers. If the 64 KiB limit is reached, narrow the filter or use `cat --lines`. For references, use `wit rg --heading -C 2 PATTERN owner/repo src` to avoid repeating the path on each line.
 
+For a method, use `wit ast symbols --member Group.invoke --source pallets/click src/click/core.py` or pass `member: "Group.invoke"` to `wit_ast` or `codemode.wit.ast`. Check for overloads. A miss does not rule out an inherited method.
+
 If a broad search skips a large file, retry `wit rg -m 1 PATTERN owner/repo exact/path` or read `wit cat -n --lines START-END owner/repo exact/path`. A single named file can be up to 16 MiB. In MCP use the exact file in `path_prefix` on `wit_search_code` or `path` on `wit_read`. Check coverage before claiming absence.
 
 A search line containing `[…]` is an excerpt. For exact text use `wit rg --full-lines` or `wit cat --lines`. When a path follows a Git link, cite the destination path and line.
@@ -297,6 +299,7 @@ wit ast query '(function_definition name: (identifier) @name)' owner/repo app.py
 |------|-------------|
 | `-k/--kind` | Keep only these kind labels (`fn`, `struct`, `class`, `method`, …); repeatable |
 | `--name` | Keep only names matching a regex |
+| `--member` | Select the exact declaring type and method, e.g. `Group.invoke` or `IterMut::next` |
 | `-g/--glob` | Filter files by glob |
 | `--lang` | Restrict to one language (required for `query` unless PATH is one file) |
 | `--max-files` | Parse at most N files (default 500) |

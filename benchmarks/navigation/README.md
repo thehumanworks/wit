@@ -438,6 +438,58 @@ WIT_BEFORE=/path/to/v0.1.83 WIT_AFTER=/path/to/wit \
   node benchmarks/navigation/large-files.cjs
 ```
 
+## Finding a declared method on 22 December 2026
+
+An agent knows the type, method and file. It needs the right range and
+source at a specific commit. The [live replay](members.cjs) compares
+v0.1.84 with `ast symbols --member Type.method --source` on the same
+seven files in native memory mode. Each result must match the pinned
+Git lines, including the path and inclusive range.
+
+| Declaration | Lines | `--name` stdout tokens | `--member` stdout tokens |
+| --- | ---: | ---: | ---: |
+| [Click Group.invoke](https://github.com/pallets/click/blob/656c391b60c93f2cb052967f7e9c66a8d678900d/src/click/core.py#L2429-L2493) | 2429–2493 | 1,247 | 563 |
+| [Django URLField.to_python](https://github.com/django/django/blob/75c356457b9c742933124e6dc2eb7422135c5c30/django/forms/fields.py#L785-L804) | 785–804 | 2,391 | 171 |
+| [Rust IterMut::next](https://github.com/rust-lang/rust/blob/47a8f579a69d8698076118bb70e11452ce91d6b3/library/alloc/src/collections/btree/map.rs#L1837-L1845) | 1837–1845 | 1,328 | 86 |
+| [Go response.Write](https://github.com/golang/go/blob/3901409b5d0fb7c85a3e6730a59943cc93b2835c/src/net/http/server.go#L1664-L1666) | 1664–1666 | 602 | 41 |
+| [OpenJDK KeySet.remove](https://github.com/openjdk/jdk/blob/9ad2e63f176364b96a827af80055e7db4b61fc9a/src/java.base/share/classes/java/util/HashMap.java#L994-L996) | 994–996 | 334 | 45 |
+| [CPython Semaphore.acquire](https://github.com/python/cpython/blob/ebf955df7a89ed0c7968f79faec1de49f61ed7cb/Lib/asyncio/locks.py#L386-L426) | 386–426 | 618 | 337 |
+| [VS Code Emitter.dispose](https://github.com/microsoft/vscode/blob/ac4cbdf48759c7d8c3eb91ffe6bb04316e263c57/src/vs/base/common/event.ts#L1039-L1070) | 1039–1070 | 594 | 340 |
+| **Total** | | **7,114** | **1,583** |
+
+Passing the qualified spelling to the old `--name` regex returned no
+source in all seven cases. Anchoring the method name alone returned all
+seven targets among 61 definitions. The table compares this successful
+one-call approach with the new one, counting stdout with `o200k_base`.
+The replay also checks that the old regex results are unchanged.
+Filtering `--json` locally by parent or signature and calling `cat --lines`
+worked in 14 Wit calls. The new selector needed seven. A `gh api` download
+and a language parser can also solve the task. Python's `ast` independently
+confirmed the ranges for the three Python examples.
+
+Direct MCP and Code Mode each returned 61 items in 31,866 bytes with the
+anchored method names and seven items in 5,110 bytes with `member`.
+Counts cover compact JSON for the structured pages, including provenance.
+Code Mode can already filter before returning to the model. This replay
+measures the operation itself. It excludes transport, setup and latency.
+
+With the file omitted, the intended range appeared among the results for
+one of five large repositories before and three after. Django worked in
+both runs. The extra type hint recovered Rust and OpenJDK. Go and VS Code
+still missed the expected file. Different types can share a short name.
+GitHub's index can change, so the separate unscoped run reports observed
+hits and does not require a fixed ranking. Check the coverage warning.
+
+Run with Node, Python 3, Git, a signed-in GitHub CLI and `js-tiktoken`.
+
+```bash
+work=$(mktemp -d)
+npm install --prefix "$work" --ignore-scripts --no-audit --no-fund js-tiktoken@1.0.21
+export NODE_PATH="$work/node_modules" WIT_BEFORE=/path/to/v0.1.84 WIT_AFTER=/path/to/wit
+node benchmarks/navigation/members.cjs
+node benchmarks/navigation/members.cjs --unscoped
+```
+
 ## What to pursue next
 
 Keep the small set of familiar commands. Prioritize scoped reads and compact

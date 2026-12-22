@@ -3281,6 +3281,8 @@ pub struct AstArgs {
     pub export: Option<String>,
     /// Name regex for symbols. Try ^name$ without path for a pinned lookup. Check coverage.candidates_only.
     pub name: Option<String>,
+    /// Exact direct method declaration (Group.invoke or IterMut::next). Keeps overloads. No inheritance lookup.
+    pub member: Option<String>,
     /// Maximum files parsed (default 200, max 1000).
     pub max_files: Option<usize>,
     /// Include skipped paths and reasons (up to 20, subject to max_bytes).
@@ -3309,7 +3311,7 @@ pub struct AstItem {
     pub end_line: usize,
     pub start_col: usize,
     pub end_col: usize,
-    /// symbols: enclosing definition, if any.
+    /// symbols: enclosing definition or Go receiver for member lookups.
     pub parent: Option<String>,
     /// symbols: nesting depth (0 = top level).
     pub depth: usize,
@@ -4069,6 +4071,19 @@ impl WitOperations {
         args: AstArgs,
     ) -> Result<Page<AstItem>, String> {
         context.check()?;
+        if args.member.is_some()
+            && (args.mode != AstMode::Symbols
+                || args.name.is_some()
+                || args.export.is_some()
+                || args.query.is_some())
+        {
+            return Err("member requires symbols mode without name, export or query".into());
+        }
+        let member = args
+            .member
+            .as_deref()
+            .map(str::parse::<ast::Member>)
+            .transpose()?;
         let go_target = args
             .go_target
             .as_deref()
@@ -4120,6 +4135,7 @@ impl WitOperations {
             _ => {}
         }
         let filter = SymbolFilter {
+            member,
             kinds: args
                 .kinds
                 .iter()
@@ -4159,8 +4175,7 @@ impl WitOperations {
             excludes,
         };
         let accepts = |path: &str| {
-            AstLanguage::from_path(path)
-                .is_some_and(|lang| language.is_none_or(|target| lang == target))
+            AstLanguage::from_path(path).is_some_and(|lang| filter.accepts_language(lang, language))
         };
         let mut report = ScanReport::for_page(args.show_skipped);
         let snapshot = if path_prefix.is_empty()
@@ -4173,7 +4188,11 @@ impl WitOperations {
             } = &snapshot
         {
             let index = context
-                .wait(pin.symbol_index(name, max_files, |p| accepts(p) && filters.accepts(p)))
+                .wait(
+                    pin.symbol_index_with_owner(name, filter.hint_owner(), max_files, |p| {
+                        accepts(p) && filters.accepts(p)
+                    }),
+                )
                 .await?
                 .map_err(snapshot_error)?;
             report.candidates_only = index.candidates_only;
@@ -4223,6 +4242,9 @@ impl WitOperations {
             "include_rendered_text": args.include_rendered_text,
             "show_skipped": args.show_skipped,
         });
+        if let Some(member) = &args.member {
+            key["member"] = json!(member);
+        }
         if report.candidates_only
             && let Some(view) = snapshot.memory()
         {

@@ -280,7 +280,7 @@ mod tests {
         let server = MockServer::start().await;
         let root = "a".repeat(40);
         let file = "b".repeat(40);
-        let text = "fn find_me() {}\n";
+        let text = "impl Job { fn find_me() {} }\n";
         for (endpoint, body) in [
             (
                 format!("/repos/{REPO}"),
@@ -311,9 +311,10 @@ mod tests {
                 json!({"encoding":"utf-8","content":text,"size":text.len()}),
             ),
         ] {
+            let count = if endpoint == "/search/code" { 2 } else { 1 };
             Mock::given(path(endpoint))
                 .respond_with(ResponseTemplate::new(200).set_body_json(body))
-                .expect(1)
+                .expect(count)
                 .mount(&server)
                 .await;
         }
@@ -324,11 +325,22 @@ mod tests {
             .await
             .unwrap();
         run_commands(
-            "ast symbols --name '^find_me$' --glob '*.rs' --max-files 1 --json\nast symbols --name find_me --lang rust --source\ncat demo.rs".as_bytes(),
+            "ast symbols --name '^find_me$' --glob '*.rs' --max-files 1 --json\nast symbols --name find_me --lang rust --source\nast symbols --member Job::find_me --source\ncat demo.rs".as_bytes(),
             REPO, PIN, &["ignore.rs".into()], Memory::Pinned(Arc::new(pin))
         ).await.unwrap();
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 6);
+        let terms: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path() == "/search/code")
+            .flat_map(|r| r.url.query_pairs())
+            .filter(|(k, _)| k == "q")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(
+            terms,
+            ["find_me repo:owner/repo", "Job find_me repo:owner/repo"]
+        );
         assert!(
             requests
                 .iter()

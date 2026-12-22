@@ -16,6 +16,7 @@ Structural search built on tree-sitter (rust, python, javascript, typescript, ts
 
 Examples:
   wit ast symbols --source --name '^(foo|bar)$' owner/repo src/a.rs src/b.rs
+  wit ast symbols --member Group.invoke --source pallets/click src/click/core.py
   wit ast symbols ratatui/ratatui src/widgets/block.rs
   wit ast symbols ratatui/ratatui src/widgets --kind fn --name '^render'
   wit ast symbols -r ratatui/ratatui --glob '*.rs' --json

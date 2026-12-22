@@ -75,6 +75,7 @@ const wrong = {
   "ast::encloses": "true",
   "ast::fits": "true",
   "ast::keep": "true",
+  "ast::member": "declared.is_some() && method == name",
   "ast::hint_identifier": "!name.is_empty()",
   "ast::exhaustive": "scan_complete",
   "ast::prefix": "Some(text.len())",

@@ -82,7 +82,7 @@ export type ReadInput = { cursor?: string | null; end_line?: number | null; form
 
 export type ReadResult = StructuredReadPage | CompactReadTextPage | CompactReadLinesPage;
 
-export type AstInput = { cursor?: string | null; exclude?: Array<string>; export?: string | null; globs?: Array<string>; go_target?: string | null; include_rendered_text?: boolean; kinds?: Array<string>; language?: string | null; max_bytes?: number | null; max_files?: number | null; max_items?: number | null; mode?: AstMode; name?: string | null; path?: string | null; query?: string | null; show_skipped?: boolean; snapshot_id: string };
+export type AstInput = { cursor?: string | null; exclude?: Array<string>; export?: string | null; globs?: Array<string>; go_target?: string | null; include_rendered_text?: boolean; kinds?: Array<string>; language?: string | null; max_bytes?: number | null; max_files?: number | null; max_items?: number | null; member?: string | null; mode?: AstMode; name?: string | null; path?: string | null; query?: string | null; show_skipped?: boolean; snapshot_id: string };
 
 export type AstResult = { api_version: string; budget: BudgetInfo; coverage?: Coverage | null; has_more: boolean; items: Array<AstItem>; next_cursor?: string | null; rendered_text?: string | null; returned_items: number };
 
@@ -115,7 +115,7 @@ export interface WitCodeModeApi {
   read(arguments: ReadInput & { format: "structured" }): Promise<StructuredReadPage>;
   read(arguments: ReadInput & { format: "lines" }): Promise<CompactReadLinesPage>;
   read(arguments: ReadInput & { format?: "text" }): Promise<CompactReadTextPage>;
-  /** Find definition ranges by name, trace a Python export or run a tree-sitter query. For ^name$ without path, check coverage.candidates_only before inferring absence. */
+  /** Find ranges by name regex or exact member (Type.method, direct declarations only), trace a Python export or run a tree-sitter query. Check coverage.candidates_only before inferring absence. */
   ast(arguments: AstInput): Promise<AstResult>;
   /** Rank source snippets across files. Use pair_tests for one identifier and its test, or traceback for Python crash frames. */
   context(arguments: ContextInput): Promise<ContextResult>;

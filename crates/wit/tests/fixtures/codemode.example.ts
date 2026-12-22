@@ -57,6 +57,13 @@ async function inspectRepository(): Promise<string> {
   });
   const candidatesOnly: boolean | undefined = definitions.coverage?.candidates_only;
   void candidatesOnly;
+  const method = await codemode.wit.ast({
+    snapshot_id: opened.snapshot_id,
+    path: "crates/wit/src/operation_registry.rs",
+    member: "OperationDescriptor::input_schema",
+  });
+  const declaringType: string | null | undefined = method.items[0]?.parent;
+  void declaringType;
   const firstPath: string | undefined = definitions.items[0]?.path ?? search.items[0]?.path ?? listing.items[0]?.path;
   const firstLine: number | undefined = definitions.items[0]?.start_line ?? search.items[0]?.match_line;
 

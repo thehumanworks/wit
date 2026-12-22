@@ -543,6 +543,16 @@ async fn wit_mcp_v2_snapshot_provenance_pagination_and_replay() -> anyhow::Resul
         assert_eq!(symbols["items"][0]["commit_sha"], original_sha);
         assert_eq!(symbols["items"][0]["capture"], serde_json::Value::Null);
 
+        // The top-level demo function must not satisfy a method request.
+        let methods = call_tool_json(
+            &client,
+            "wit_ast",
+            object!({"snapshot_id":snapshot_id, "path":"src/lib.rs", "member":"Widget.demo"}),
+        )
+        .await?;
+        assert_eq!(methods["returned_items"], 0);
+        assert_eq!(methods["coverage"]["complete"], true);
+
         let captures = call_tool_json(
             &client,
             "wit_ast",

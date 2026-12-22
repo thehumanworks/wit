@@ -5,6 +5,26 @@ use wit_contracts::{ast, lines, mcp, paths, refs, rg, search};
 const COUNTS: [usize; 6] = [0, 1, 2, 4, usize::MAX - 1, usize::MAX];
 
 #[test]
+fn matching_members_are_exact_nonempty_pairs() {
+    let names = ["", "Read", "read", "Reader", "λ", "读取"];
+    for owner in names {
+        for method in names {
+            for declared in names.into_iter().map(Some).chain([None]) {
+                for name in names {
+                    let expected = declared
+                        .filter(|s| !s.is_empty())
+                        .zip((!name.is_empty()).then_some(name));
+                    assert_eq!(
+                        ast::member(owner, method, declared, name),
+                        expected == Some((owner, method))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn previews_match_splitting_the_actual_bytes_including_line_terminators() {
     // Exhaust all short strings over text, LF, CR and a multibyte character.
     for length in 0..=6 {

@@ -135,16 +135,26 @@ async fn code_mode_reads_the_exact_span_reported_by_ast() -> anyhow::Result<()> 
         const symbols = await codemode.wit.ast({ snapshot_id, path: "src", name: "^demo$" });
         const { path, start_line, end_line } = symbols.items[0];
         const source = await codemode.wit.read({ snapshot_id, path, start_line, end_line });
+        const methods = await codemode.wit.ast({ snapshot_id, path, member: "Job::run" });
+        const [method] = methods.items;
+        const body = await codemode.wit.read({
+          snapshot_id, path, start_line: method.start_line, end_line: method.end_line
+        });
         const matches = await codemode.wit.ast({
           snapshot_id, path, mode: "query", language:"rust",
           query: "(function_item name: (identifier) @name)"
         });
-        return { body: source.text, name: matches.items[0].name, method: codemode.wit.help("ast").name };
+        return { body: source.text, name: matches.items[0].name, method: codemode.wit.help("ast").name,
+          selected: [methods.items.length, method.parent, body.text, method.blob_sha === body.blob_sha] };
         "#,
     ).await?;
     assert_eq!(result["body"], "pub fn demo() {}");
     assert_eq!(result["name"], "demo");
     assert_eq!(result["method"], "ast");
+    assert_eq!(
+        result["selected"],
+        json!([1, "Job", " fn run() { work() }", true])
+    );
     shutdown_client(client).await?;
     wait_for_empty_directory(temp.path()).await
 }
@@ -901,7 +911,10 @@ fn seed_cached_repo(cache_dir: &Path) -> anyhow::Result<CachedRepoFixture> {
     run_git(&["checkout", "-b", "main"], Some(&worktree))?;
     std::fs::create_dir_all(worktree.join("src"))?;
     std::fs::write(worktree.join("README.md"), "alpha\nbeta\ngamma\n")?;
-    std::fs::write(worktree.join("src/lib.rs"), "pub fn demo() {}\n")?;
+    std::fs::write(
+        worktree.join("src/lib.rs"),
+        "pub fn demo() {}\nimpl Other { fn run() {} }\nimpl Job {\n fn run() { work() }\n}\n",
+    )?;
     std::fs::write(
         worktree.join("medium.txt"),
         format!(

@@ -61,6 +61,19 @@ impl MemoryPin<ReqwestGitHubClient> {
         max_files: usize,
         eligible: impl Fn(&str) -> bool,
     ) -> SnapshotResult<SymbolIndex> {
+        self.symbol_index_with_owner(name, None, max_files, eligible)
+            .await
+    }
+
+    /// Include a declaring type in the same bounded search when possible.
+    /// Both terms have to pass the identifier check independently.
+    pub async fn symbol_index_with_owner(
+        &self,
+        name: &str,
+        owner: Option<&str>,
+        max_files: usize,
+        eligible: impl Fn(&str) -> bool,
+    ) -> SnapshotResult<SymbolIndex> {
         let normal = |snapshot| SymbolIndex {
             snapshot,
             candidates_only: false,
@@ -79,7 +92,13 @@ impl MemoryPin<ReqwestGitHubClient> {
             });
         };
 
-        let locate = || self.candidates(hints, name, max_files, &eligible);
+        // Use the complete search text as the cache key. Two owners with
+        // the same method can have entirely different candidate files.
+        let qualified = owner
+            .filter(|s| wit_contracts::ast::hint_identifier(s.as_bytes()))
+            .map(|s| format!("{s} {name}"));
+        let terms = qualified.as_deref().unwrap_or(name);
+        let locate = || self.candidates(hints, terms, max_files, &eligible);
         let mut miss = None;
         if hints.large && self.full.get().is_none() {
             match locate().await {

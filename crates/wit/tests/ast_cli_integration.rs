@@ -284,6 +284,64 @@ fn ast_query_runs_tree_sitter_queries_across_files() -> anyhow::Result<()> {
 }
 
 #[test]
+fn declared_member_selects_the_body_before_source_and_json_output() -> anyhow::Result<()> {
+    let fixture = seed_with(&[(
+        "steps.py",
+        "class Other:\n    def run(self): pass\nclass Job:\n    @classmethod\n    def run(cls):\n        return 42\nclass Child(Job): pass\n",
+    )])?;
+    let args = ["ast", "symbols", "owner/repo", "--member", "Job.run"];
+    let source = wit(&fixture, &[&args[..], &["--source"]].concat())?;
+    assert_eq!(
+        stdout(&source),
+        "steps.py:5-6\n    def run(cls):\n        return 42\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&source.stderr)
+            .matches("snapshot:")
+            .count(),
+        1
+    );
+    let json = stdout(&wit(
+        &fixture,
+        &[&args[..], &["--json", "steps.py"]].concat(),
+    )?);
+    let pages: serde_json::Value = serde_json::from_str(&json)?;
+    let matches = pages[0]["symbols"].as_array().unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["parent"], "Job");
+    assert_eq!(matches[0]["name"], "run");
+    assert_eq!(matches[0]["depth"], 1);
+    let inherited = wit(
+        &fixture,
+        &[
+            "ast",
+            "symbols",
+            "--member",
+            "Child.run",
+            "--source",
+            "owner/repo",
+            "steps.py",
+        ],
+    )?;
+    assert!(stdout(&inherited).is_empty());
+    assert!(String::from_utf8_lossy(&inherited.stderr).contains("direct declaration"));
+    for extra in [
+        vec!["--ignore", "steps.py"],
+        vec!["--kind", "class"],
+        vec!["--glob", "*.go"],
+    ] {
+        let filtered = wit(&fixture, &[&args[..], &["--source"], &extra].concat())?;
+        assert!(stdout(&filtered).is_empty());
+    }
+    for extra in [["--name", "run"], ["--export", "run"]] {
+        let rejected = wit(&fixture, &[&args[..], &extra].concat())?;
+        assert!(!rejected.status.success());
+        assert!(!String::from_utf8_lossy(&rejected.stderr).contains("snapshot:"));
+    }
+    Ok(())
+}
+
+#[test]
 fn source_returns_exact_lines_once_in_path_order() -> anyhow::Result<()> {
     let fixture = seed()?;
     let args = [
