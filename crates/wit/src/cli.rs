@@ -504,7 +504,7 @@ enum Commands {
     #[command(
         name = "ast",
         about = "Find definitions or query syntax",
-        after_help = "Structural search built on tree-sitter (rust, python, javascript, typescript, tsx, go, java, c). `symbols` indexes definitions with exact line ranges and nesting so you can read precisely the lines you need; `query` runs a raw tree-sitter S-expression query and prints every capture with its position.\n\nExamples:\n  wit ast symbols --source --name '^(foo|bar)$' owner/repo src/a.rs src/b.rs\n  wit ast symbols ratatui/ratatui src/widgets/block.rs\n  wit ast symbols ratatui/ratatui src/widgets --kind fn --name '^render'\n  wit ast symbols -r ratatui/ratatui --glob '*.rs' --json\n  wit ast query '(call_expression function: (identifier) @callee (#eq? @callee \"render\"))' ratatui/ratatui src --lang rust\n  wit ast query '(function_definition name: (identifier) @name)' owner/repo app.py"
+        after_help = "Structural search built on tree-sitter (rust, python, javascript, typescript, tsx, go, java, c). `symbols` indexes definitions with exact line ranges and nesting so you can read precisely the lines you need; `query` runs a raw tree-sitter S-expression query and prints every capture with its position.\n\nExamples:\n  wit ast symbols --source --name '^(foo|bar)$' owner/repo src/a.rs src/b.rs\n  wit ast symbols --member Group.invoke --source pallets/click src/click/core.py\n  wit ast symbols ratatui/ratatui src/widgets/block.rs\n  wit ast symbols ratatui/ratatui src/widgets --kind fn --name '^render'\n  wit ast symbols -r ratatui/ratatui --glob '*.rs' --json\n  wit ast query '(call_expression function: (identifier) @callee (#eq? @callee \"render\"))' ratatui/ratatui src --lang rust\n  wit ast query '(function_definition name: (identifier) @name)' owner/repo app.py"
     )]
     Ast {
         #[command(subcommand)]
@@ -580,7 +580,7 @@ enum AstCommands {
         args: Vec<String>,
 
         /// Print matching definition lines with path:start-end headers (64 KiB total)
-        #[arg(long, requires = "name", conflicts_with = "json")]
+        #[arg(long, requires = "symbol_selector", conflicts_with = "json")]
         source: bool,
 
         /// Keep only these kind labels (fn, struct, class, method, ...); repeatable
@@ -588,12 +588,16 @@ enum AstCommands {
         kind: Vec<String>,
 
         /// Trace one exact Python export from a module to its definition (up to 12 files)
-        #[arg(long, value_name = "NAME", conflicts_with_all = ["name", "kind", "source", "glob"])]
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["name", "member", "kind", "source", "glob"])]
         export: Option<String>,
 
         /// Match definition names by regex. Try ^name$ without PATH for a pinned lookup in large repos (authenticated memory mode, partial coverage)
-        #[arg(long = "name", value_name = "REGEX")]
+        #[arg(long = "name", value_name = "REGEX", group = "symbol_selector")]
         name: Option<String>,
+
+        /// Exact declared method (Group.invoke or IterMut::next). Keeps overloads. No inheritance lookup
+        #[arg(long, value_name = "TYPE.METHOD", group = "symbol_selector")]
+        member: Option<ast::Member>,
 
         /// Glob pattern to filter files (e.g., "*.rs", "src/**")
         #[arg(short = 'g', long = "glob")]
@@ -1526,6 +1530,7 @@ async fn run_ast(
             source,
             export,
             name,
+            member,
             glob,
             lang,
             go_target,
@@ -1536,6 +1541,7 @@ async fn run_ast(
         } => {
             let filter = SymbolFilter {
                 kinds: kind,
+                member,
                 name: match name {
                     Some(pattern) => Some(
                         regex::Regex::new(&pattern)
@@ -1722,11 +1728,10 @@ async fn run_ast(
                 let allowed = wit::snapshot::memory_path_filter(&walk)?;
                 let pin = memory.browser(&repo, branch.as_deref(), "").await?;
                 let index = pin
-                    .symbol_index(name, max_files, |p| {
+                    .symbol_index_with_owner(name, filter.hint_owner(), max_files, |p| {
                         allowed(p)
-                            && AstLanguage::from_path(p).is_some_and(|lang| {
-                                language_filter.is_none_or(|wanted| wanted == lang)
-                            })
+                            && AstLanguage::from_path(p)
+                                .is_some_and(|lang| filter.accepts_language(lang, language_filter))
                     })
                     .await?;
                 scan.candidates_only = index.candidates_only;
@@ -1762,7 +1767,7 @@ async fn run_ast(
                 .iter()
                 .any(|prefix| wit::gitops::ops::path_under_prefix(file, prefix)))
             && AstLanguage::from_path(file).is_some_and(|lang| match &job {
-                AstJob::Symbols(..) => language_filter.is_none_or(|wanted| wanted == lang),
+                AstJob::Symbols(filter, _) => filter.accepts_language(lang, language_filter),
                 AstJob::Query { language, .. } => *language == lang,
             })
     };
@@ -1822,6 +1827,16 @@ async fn run_ast(
     }
 
     scan.warn("--max-files");
+    if let AstJob::Symbols(filter, _) = &job
+        && filter.member.is_some()
+    {
+        reports.retain(|r| !r.symbols.is_empty());
+        if reports.is_empty() && excerpts.text.is_empty() && excerpts.omitted.is_none() {
+            eprintln!(
+                "note: no direct declaration in the files checked. Inherited and dynamic methods are not resolved"
+            );
+        }
+    }
     if scan.candidates_only
         && let AstJob::Symbols(filter, _) = &job
         && let Some(name) = filter.hint_name()

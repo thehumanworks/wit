@@ -103,7 +103,7 @@ fn only_bare_or_fully_anchored_ascii_identifiers_can_supply_a_hint() {
     ] {
         let filter = SymbolFilter {
             name: Some(Regex::new(pattern).unwrap()),
-            kinds: vec![],
+            ..Default::default()
         };
         assert_eq!(filter.hint_name(), expected);
     }
@@ -213,6 +213,25 @@ async fn bare_regex_prefers_exact_definition_and_pages_without_repeating_search(
     let second = ops.ast(&ctx, request.clone()).await.unwrap();
     assert_eq!(second.items[0].name, "parse_fn_params_more");
     assert!(!second.has_more && !second.coverage.unwrap().complete);
+    // A new owner changes the search, but only the syntax at the pin
+    // can decide which type actually declares the method.
+    for (owner, count) in [("Parser", 1), ("Unrelated", 0)] {
+        search(
+            &server,
+            &format!("{owner} parse_fn_params"),
+            candidates(&["function.rs"]),
+        )
+        .await;
+        let lookup = AstArgs {
+            snapshot_id: request.snapshot_id.clone(),
+            member: Some(format!("{owner}::parse_fn_params")),
+            ..Default::default()
+        };
+        let page = ops.ast(&ctx, lookup).await.unwrap();
+        assert_eq!(page.items.len(), count);
+        let coverage = page.coverage.unwrap();
+        assert!(coverage.candidates_only && !coverage.complete);
+    }
     // A typed name that appears only in a comment or at a call site is
     // inconclusive. Candidate views must never become a complete index.
     search(&server, "ParserCall", candidates(&["function.rs"])).await;

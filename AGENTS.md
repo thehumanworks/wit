@@ -16,6 +16,7 @@ This is a Cargo workspace with several crates:
 - `src/snapshot/`: Disk adapter + memory helpers (`memory_ops.rs`) for the shared `wit-snapshot` open/list/tree/read/search contract; CLI `--backend memory|disk` for tree/ls/cat/rg/sed/head/tail, cache pin, and branches.
 - `src/sed.rs`: POSIX-style sed parser and execution engine for `wit sed`. ~1140 lines including 25+ unit tests.
 - `src/ast.rs`: tree-sitter AST search (`symbols` definition index with exact ranges and nesting; `run_query` raw queries) for rust/python/javascript/typescript/tsx/go/java/c. Backs `wit ast` and MCP `wit_ast`; grammars are native-only (ADR 0008). Adding a language = grammar crate + extension list + definition query + kind labels; `every_builtin_symbol_query_compiles` guards the queries.
+- `src/ast/member.rs` checks method owners in the syntax tree. Keep overloads and match direct declarations before excerpt and page limits. Never infer a receiver from the displayed signature.
 - `src/operation_registry.rs` defines direct operations and Code Mode method metadata. After changing a method, run `bash scripts/generate_codemode_declarations.sh` to regenerate the TypeScript declarations and the worker catalog in `crates/wit-quickjs-spike/src/codemode.methods.json`.
 
 ### `crates/wit-snapshot/` — no-FS memory snapshots (+ wasm32 fetch client)
@@ -96,7 +97,7 @@ This is a Cargo workspace with several crates:
 | `sed`      |       | POSIX-style sed on a file from a cached repo | `-r` / `--repo`, `-n`, `-e`, `-f` |
 | `head`     |       | First N lines of a file (default: 10) | `-r` / `--repo`, `-n`, `-N` |
 | `tail`     |       | Last N lines / from line N onward | `-r` / `--repo`, `-n`, `-p`, `-N` |
-| `ast`      |       | tree-sitter structural search: `symbols` (definitions with exact ranges) or `query` (raw tree-sitter query) | `-k/--kind`, `--name`, `--source`, `--export`, `--go-target`, `--show-skipped`, `-g`, `--lang`, `--json` |
+| `ast`      |       | tree-sitter structural search: `symbols` (definitions with exact ranges) or `query` (raw tree-sitter query) | `-k/--kind`, `--name`, `--member`, `--source`, `--export`, `--go-target`, `--show-skipped`, `-g`, `--lang`, `--json` |
 | `skill`    |       | Print or install the bundled agent skill | `load`, `install --path` |
 | `mcp`      |       | Start the MCP server (direct by default; Code Mode experimental) | `--transport stdio`, `--mode` |
 

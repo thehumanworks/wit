@@ -15,7 +15,9 @@
 //! crate and the URL API keep their regex outline (see ADR 0008).
 
 mod exports;
+mod member;
 pub use exports::{ExportSite, trace_export};
+pub use member::Member;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -312,7 +314,7 @@ pub struct AstSymbol {
     pub end_line: usize,
     pub start_col: usize,
     pub end_col: usize,
-    /// Name of the nearest enclosing definition, if any.
+    /// Nearest enclosing definition, or the Go receiver on a member lookup.
     pub parent: Option<String>,
     /// Nesting depth among definitions (0 = top level).
     pub depth: usize,
@@ -327,12 +329,29 @@ pub struct SymbolFilter {
     pub kinds: Vec<String>,
     /// Keep only names matching this regex.
     pub name: Option<Regex>,
+    /// Direct method declaration, with an exact owner and name.
+    pub member: Option<Member>,
 }
 
 impl SymbolFilter {
-    /// Use a literal needle as a location hint. The original regex still
-    /// decides which definitions are returned, including substring matches.
+    /// Apply this before spending candidate, download or parse budgets.
+    /// The C grammar has free functions but no method declarations.
+    pub fn accepts_language(&self, lang: AstLanguage, wanted: Option<AstLanguage>) -> bool {
+        wanted.is_none_or(|target| lang == target)
+            && (self.member.is_none() || lang != AstLanguage::C)
+    }
+
+    pub fn hint_owner(&self) -> Option<&str> {
+        self.member.as_ref().map(|member| member.owner.as_str())
+    }
+
+    /// Use a literal needle as a location hint. The original filter still
+    /// decides which definitions are returned at the pinned commit.
     pub fn hint_name(&self) -> Option<&str> {
+        if let Some(member) = &self.member {
+            let method = member.method.as_str();
+            return wit_contracts::ast::hint_identifier(method.as_bytes()).then_some(method);
+        }
         let pattern = self.name.as_ref()?.as_str();
         let name = pattern
             .strip_prefix('^')
@@ -430,8 +449,9 @@ fn symbols_in_tree(
 
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
-    // (start_byte, end_byte, symbol) for nesting computation.
-    let mut found: Vec<(usize, usize, AstSymbol)> = Vec::new();
+    // Retain the enclosing definitions until depth and parent are known,
+    // even when only a single method matches.
+    let mut found = Vec::new();
     while let Some(matched) = matches.next() {
         let mut def_node = None;
         let mut name_node = None;
@@ -465,7 +485,11 @@ fn symbols_in_tree(
             depth: 0,
             signature: truncate_snippet(node_text(def, source)),
         };
-        found.push((def.start_byte(), def.end_byte(), symbol));
+        let selected = filter
+            .member
+            .as_ref()
+            .is_none_or(|member| member.matches(language, def, source, &symbol.name));
+        found.push((def.start_byte(), def.end_byte(), symbol, selected));
     }
 
     // Deterministic order and de-duplication (a node can satisfy two patterns).
@@ -474,7 +498,7 @@ fn symbols_in_tree(
 
     // Nesting: nearest earlier definition whose byte range contains this one.
     let mut stack: Vec<(usize, usize, String)> = Vec::new();
-    for (start, end, symbol) in &mut found {
+    for (start, end, symbol, selected) in &mut found {
         while stack
             .last()
             .is_some_and(|(lo, hi, _)| !wit_contracts::ast::encloses(*lo, *hi, *start, *end))
@@ -483,13 +507,18 @@ fn symbols_in_tree(
         }
         symbol.depth = stack.len();
         symbol.parent = stack.last().map(|(_, _, name)| name.clone());
+        if *selected
+            && language == AstLanguage::Go
+            && let Some(member) = &filter.member
+        {
+            symbol.parent = Some(member.owner.clone());
+        }
         stack.push((*start, *end, symbol.name.clone()));
     }
 
     Ok(found
         .into_iter()
-        .map(|(_, _, symbol)| symbol)
-        .filter(|symbol| filter.keep(symbol))
+        .filter_map(|(_, _, symbol, selected)| (selected && filter.keep(&symbol)).then_some(symbol))
         .collect())
 }
 
@@ -777,7 +806,7 @@ macro_rules! say { () => {} }
             source,
             &SymbolFilter {
                 kinds: vec!["fn".into()],
-                name: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -786,8 +815,8 @@ macro_rules! say { () => {} }
             AstLanguage::Rust,
             source,
             &SymbolFilter {
-                kinds: vec![],
                 name: Some(Regex::new("^(beta|Gamma)$").unwrap()),
+                ..Default::default()
             },
         )
         .unwrap();

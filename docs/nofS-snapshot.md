@@ -36,6 +36,13 @@ files exceed the parse limit. A reported repository size of at least
 512 MiB lets Wit try this before requesting the recursive tree. A complete
 scoped session stays within its own index.
 
+For a direct method lookup, Wit can include the type and method in
+the same request. Both identifiers must independently pass the ASCII
+hint check. A different type gets a different candidate set. The pinned
+syntax tree determines the owner even if a hit only mentions the type
+in a comment or at a call site. C files do not consume the method scan
+budget.
+
 At most eight eligible paths from the same repository are looked up at
 the pinned commit, subject to `max_files`. Tree-sitter checks the source
 there. The CLI warns on stderr. MCP sets `coverage.candidates_only` and

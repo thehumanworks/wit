@@ -689,6 +689,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn declared_member_rejects_mixed_selectors_instead_of_ignoring_them() {
+        let (ops, id) = fixture(&[("a.py", "class A:\n    def go(self): pass")]);
+        for (key, value) in [
+            ("mode", "query"),
+            ("query", "(identifier) @id"),
+            ("name", "^go$"),
+            ("export", "A"),
+            ("member", "A.*"),
+        ] {
+            let mut args = json!({"snapshot_id":id,"member":"A.go"});
+            args[key] = json!(value);
+            let err = ops
+                .dispatch(&OperationContext::default(), "wit_ast", args)
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("member"), "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn declared_member_filters_before_pagination_and_binds_the_cursor() {
+        let (ops, id) = fixture(&[
+            (
+                "a.py",
+                "class Other:\n    def run(self): pass\nclass Job:\n    def run(self): pass\n",
+            ),
+            ("b.py", "class Job:\n    def run(self): pass\n"),
+            ("large.py", ""),
+        ]);
+        let ctx = OperationContext::default();
+        let mut args = json!({"snapshot_id":id,"member":"Job.run","max_items":1,"max_bytes":1400,"show_skipped":true});
+        let page = ops.dispatch(&ctx, "wit_ast", args.clone()).await.unwrap();
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 1400);
+        let first = &page["items"][0];
+        assert_eq!(first["parent"], "Job");
+        assert_eq!(first["start_line"], 4);
+        assert_eq!(first["blob_sha"], "blob-0");
+        assert_eq!(first["commit_sha"], "abc");
+        assert_eq!(page["has_more"], true);
+        args["cursor"] = page["next_cursor"].clone();
+        let mut different = args.clone();
+        different["member"] = json!("Other.run");
+        assert!(
+            ops.dispatch(&ctx, "wit_ast", different)
+                .await
+                .unwrap_err()
+                .message
+                .contains("cursor")
+        );
+        let second = ops.dispatch(&ctx, "wit_ast", args).await.unwrap();
+        assert_eq!(second["items"][0]["path"], "b.py");
+        assert_eq!(second["has_more"], false);
+        assert_eq!(second["coverage"]["complete"], false);
+        assert_eq!(second["coverage"]["oversized"], 1);
+    }
+
+    #[tokio::test]
     async fn named_large_file_pages_retain_the_lookahead_and_blob_identity() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
         let server = MockServer::start().await;

@@ -42,11 +42,11 @@
     "signature": "read({ snapshot_id, path, start_line?, end_line?, format?: 'text' | 'lines' | 'structured', cursor?, max_lines?, max_bytes? })"
   },
   {
-    "description": "Find definition ranges by name, trace a Python export or run a tree-sitter query. For ^name$ without path, check coverage.candidates_only before inferring absence.",
+    "description": "Find ranges by name regex or exact member (Type.method, direct declarations only), trace a Python export or run a tree-sitter query. Check coverage.candidates_only before inferring absence.",
     "example": "await codemode.wit.ast({ snapshot_id, path: 'src', kinds: ['fn'], name: '^render$' })",
     "name": "ast",
     "operation": "wit_ast",
-    "signature": "ast({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, go_target?, query?, kinds?, name?, export?, globs?, exclude?, max_files?, show_skipped?, cursor?, max_items?, max_bytes? })"
+    "signature": "ast({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, go_target?, query?, kinds?, name?, member?, export?, globs?, exclude?, max_files?, show_skipped?, cursor?, max_items?, max_bytes? })"
   },
   {
     "description": "Rank source snippets across files. Use pair_tests for one identifier and its test, or traceback for Python crash frames.",

@@ -240,6 +240,10 @@ order. The default page holds up to 20 hits with two context lines.
 - For a definition in an unknown file, pass `name: "^identifier$"` to
   `wit_ast` without `path`. If `coverage.candidates_only` is true, Wit
   checked likely files at the requested commit. A miss is inconclusive.
+- For a specific method, pass `member: "Group.invoke"` to `wit_ast`
+  or `codemode.wit.ast`. This selects direct declarations before paging.
+  Use the returned path and range with `wit_read`. Check that the server
+  advertises `member` first. Older servers can ignore unknown fields.
 - `wit_search_code` and `wit_context` mark cuts on long lines with `[…]`.
   Use `wit_read` for original source. An explicit symlink path returns
   the destination's path, blob and line numbers.
@@ -790,6 +794,26 @@ stderr. Narrow the paths or use `cat --lines` if a definition is too long.
 Omit `--source` for an outline or add `--json` to the outline for metadata.
 The supported languages are Rust, Python, JavaScript, TypeScript, TSX, Go,
 Java and C. Use `rg` for other languages and for references.
+
+When several types define the same method, use `--member` with the type
+and method together. For example, Click has several declarations of
+`invoke`. This reads just [Group's implementation](https://github.com/pallets/click/blob/656c391b60c93f2cb052967f7e9c66a8d678900d/src/click/core.py#L2429-L2493).
+
+```bash
+wit ast symbols --member Group.invoke --source pallets/click src/click/core.py \
+  --ref 656c391b60c93f2cb052967f7e9c66a8d678900d --backend memory
+```
+
+Use `Type.method` or `Type::method` with two case-sensitive identifiers.
+Wit checks the immediate declaring class or interface, a Go receiver
+(`response.Write`), or a Rust trait or implementation target (`IterMut::next`).
+Use the short type name without generic arguments or module paths.
+All matching declarations remain visible, including overloads and
+same-named types in different files. Narrow by path when needed.
+The lookup covers declared methods in the supported languages except C.
+It does not follow inheritance, resolve runtime dispatch or find calls.
+Use `--name` for a regex on the unqualified name. The same options work
+in `wit session`.
 
 If you only know a name, try an exact lookup with no path.
 

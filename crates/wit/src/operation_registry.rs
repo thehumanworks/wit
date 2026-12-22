@@ -189,9 +189,9 @@ declare_operations! {
     Ast {
         name: "wit_ast",
         code_method: "ast",
-        code_args: "({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, go_target?, query?, kinds?, name?, export?, globs?, exclude?, max_files?, show_skipped?, cursor?, max_items?, max_bytes? })",
+        code_args: "({ snapshot_id, mode?: 'symbols' | 'query', path?, language?, go_target?, query?, kinds?, name?, member?, export?, globs?, exclude?, max_files?, show_skipped?, cursor?, max_items?, max_bytes? })",
         code_example: "({ snapshot_id, path: 'src', kinds: ['fn'], name: '^render$' })",
-        description: "Find definition ranges by name, trace a Python export or run a tree-sitter query. For ^name$ without path, check coverage.candidates_only before inferring absence.",
+        description: "Find ranges by name regex or exact member (Type.method, direct declarations only), trace a Python export or run a tree-sitter query. Check coverage.candidates_only before inferring absence.",
         classification: Search,
         handler: ast,
         input: AstArgs,

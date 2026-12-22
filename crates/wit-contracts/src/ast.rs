@@ -54,6 +54,18 @@ pub fn keep(any_kind: bool, kind_matched: bool, name_matched: Option<bool>) -> (
     }
 }
 
+/// A missing declaring type (including a free or nested function) cannot
+/// establish membership. Compare both identifiers exactly, including case.
+pub fn member(owner: &str, method: &str, declared: Option<&str>, name: &str) -> (yes: bool)
+    ensures yes <==> owner@.len() > 0 && method@.len() > 0
+        && declared.is_some() && declared.unwrap()@ == owner@ && name@ == method@,
+{
+    match declared {
+        Some(ty) => !owner.is_empty() && !method.is_empty() && ty == owner && name == method,
+        None => false,
+    }
+}
+
 pub open spec fn identifier_byte(c: u8, first: bool) -> bool {
     65 <= c <= 90 || 97 <= c <= 122 || c == 95 || (!first && 48 <= c <= 57)
 }
